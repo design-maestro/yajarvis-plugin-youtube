@@ -1,4 +1,4 @@
-use crate::remote::{AccountProfile, Remote, TV_AGENT, WEB_VERSION};
+use crate::remote::{AccountProfile, Remote, TV_AGENT, WEB_REMIX_VERSION, WEB_VERSION};
 use jarvis_home_common::{Host, now, random, save, text};
 use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
@@ -362,6 +362,13 @@ impl Account {
         self.cookie_headers()
     }
 
+    pub fn music_cookie_headers(&self, page_id: Option<&str>) -> HeaderMap {
+        fs::read_to_string(self.host.data.join(COOKIES))
+            .ok()
+            .and_then(|data| parse_music_cookies(&data, page_id).ok())
+            .unwrap_or_default()
+    }
+
     fn cookie_headers(&self) -> HeaderMap {
         fs::read_to_string(self.host.data.join(COOKIES))
             .ok()
@@ -479,4 +486,158 @@ fn parse_cookies(data: &str) -> Result<HeaderMap, String> {
         HeaderValue::from_static(WEB_VERSION),
     );
     Ok(out)
+}
+
+pub(crate) fn parse_music_cookies(data: &str, page_id: Option<&str>) -> Result<HeaderMap, String> {
+    // (domain_specificity, value): music.youtube.com (2) overrides youtube.com (1).
+    let mut cookies: std::collections::BTreeMap<&str, (u8, &str)> = std::collections::BTreeMap::new();
+    let timestamp = now() / 1000;
+    for line in data.lines() {
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        if line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<_> = line.split('\t').collect();
+        let [domain, _, path, _, expiration, name, value] = parts.as_slice() else {
+            continue;
+        };
+        let domain = domain.trim_start_matches('.');
+        let specificity = match domain {
+            "music.youtube.com" => 2u8,
+            "youtube.com" => 1u8,
+            _ => continue,
+        };
+        if !"/youtubei/v1/browse".starts_with(path) {
+            continue;
+        }
+        if !expiration
+            .parse::<i64>()
+            .is_ok_and(|v| v == 0 || v > timestamp)
+        {
+            continue;
+        }
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            || value.is_empty()
+            || !value
+                .bytes()
+                .all(|b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+        {
+            continue;
+        }
+        match cookies.get(name) {
+            Some((existing_spec, _)) if *existing_spec > specificity => {}
+            _ => {
+                cookies.insert(*name, (specificity, *value));
+            }
+        }
+    }
+    let get = |key: &str| cookies.get(key).map(|(_, v)| *v);
+    let sid = get("SAPISID")
+        .or_else(|| get("__Secure-3PAPISID"))
+        .filter(|_| {
+            cookies.contains_key("SID")
+                || cookies.contains_key("__Secure-1PSID")
+                || cookies.contains_key("__Secure-3PSID")
+        })
+        .ok_or("В cookies.txt нет действующего входа в YouTube Music")?;
+    let origin = "https://music.youtube.com";
+    let hash = |value: &str| {
+        let input = format!("{timestamp} {value} {origin}");
+        let digest =
+            ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input.as_bytes());
+        format!("{timestamp}_{}", hex::encode(digest.as_ref()))
+    };
+    let mut auth = format!("SAPISIDHASH {}", hash(sid));
+    for (name, prefix) in [
+        ("__Secure-1PAPISID", "SAPISID1PHASH"),
+        ("__Secure-3PAPISID", "SAPISID3PHASH"),
+    ] {
+        if let Some(value) = get(name) {
+            auth += &format!(" {prefix} {}", hash(value));
+        }
+    }
+    let header = cookies
+        .iter()
+        .map(|(k, (_, v))| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut out = HeaderMap::new();
+    for (name, value) in [(AUTHORIZATION, auth), (COOKIE, header)] {
+        let mut value = HeaderValue::from_str(&value).map_err(|_| "Неверный формат кук YouTube")?;
+        value.set_sensitive(true);
+        out.insert(name, value);
+    }
+    out.insert("X-Origin", HeaderValue::from_static(origin));
+    out.insert("Origin", HeaderValue::from_static(origin));
+    out.insert("X-Goog-AuthUser", HeaderValue::from_static("0"));
+    out.insert("X-YouTube-Client-Name", HeaderValue::from_static("67"));
+    out.insert(
+        "X-YouTube-Client-Version",
+        HeaderValue::from_static(WEB_REMIX_VERSION),
+    );
+    if let Some(pid) = page_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(val) = HeaderValue::from_str(pid)
+    {
+        out.insert("X-Goog-PageId", val);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_music_cookies_prefers_music_domain_and_signs_music_origin() {
+        let future = (now() / 1000) + 3600;
+        let data = format!(
+            concat!(
+                ".youtube.com\tTRUE\t/\tTRUE\t{future}\tSID\troot_sid\n",
+                ".youtube.com\tTRUE\t/\tTRUE\t{future}\tSAPISID\troot_sapisid\n",
+                "music.youtube.com\tFALSE\t/\tTRUE\t{future}\tSAPISID\tmusic_sapisid\n",
+                ".youtube.com\tTRUE\t/\tTRUE\t{future}\t__Secure-1PAPISID\tone_p\n",
+                ".youtube.com\tTRUE\t/\tTRUE\t{future}\t__Secure-3PAPISID\tthree_p\n",
+                "www.youtube.com\tFALSE\t/\tTRUE\t{future}\tWWW_ONLY\tshould_ignore\n",
+                ".youtube.com\tTRUE\t/\tTRUE\t1000\tEXPIRED\told\n"
+            ),
+            future = future
+        );
+        let headers = parse_music_cookies(&data, Some("1122334455")).unwrap();
+        assert_eq!(headers.get("Origin").unwrap(), "https://music.youtube.com");
+        assert_eq!(headers.get("X-Origin").unwrap(), "https://music.youtube.com");
+        assert_eq!(headers.get("X-YouTube-Client-Name").unwrap(), "67");
+        assert_eq!(
+            headers.get("X-YouTube-Client-Version").unwrap(),
+            WEB_REMIX_VERSION
+        );
+        assert_eq!(headers.get("X-Goog-AuthUser").unwrap(), "0");
+        assert_eq!(headers.get("X-Goog-PageId").unwrap(), "1122334455");
+
+        let cookie = headers.get(COOKIE).unwrap().to_str().unwrap();
+        assert!(cookie.contains("SAPISID=music_sapisid"), "{cookie}");
+        assert!(!cookie.contains("root_sapisid"), "{cookie}");
+        assert!(!cookie.contains("WWW_ONLY"), "{cookie}");
+        assert!(!cookie.contains("EXPIRED"), "{cookie}");
+
+        let auth = headers.get(AUTHORIZATION).unwrap().to_str().unwrap();
+        assert!(auth.starts_with("SAPISIDHASH "), "{auth}");
+        assert!(auth.contains(" SAPISID1PHASH "), "{auth}");
+        assert!(auth.contains(" SAPISID3PHASH "), "{auth}");
+    }
+
+    #[test]
+    fn parse_music_cookies_omits_empty_page_id_and_preserves_youtube_parse() {
+        let future = (now() / 1000) + 3600;
+        let data = format!(
+            ".youtube.com\tTRUE\t/\tTRUE\t{future}\t__Secure-3PSID\tsid3\n.youtube.com\tTRUE\t/\tTRUE\t{future}\t__Secure-3PAPISID\tapisid3\n"
+        );
+        let music = parse_music_cookies(&data, Some("   ")).unwrap();
+        assert!(music.get("X-Goog-PageId").is_none());
+        let web = parse_cookies(&data).unwrap();
+        assert_eq!(web.get("Origin").unwrap(), "https://www.youtube.com");
+        assert_eq!(web.get("X-YouTube-Client-Name").unwrap(), "1");
+    }
 }

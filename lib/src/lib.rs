@@ -1,14 +1,16 @@
 mod account;
+mod dj_http;
 mod media;
 mod player_script;
 mod remote;
 mod uncensored;
 pub mod sponsorblock;
+mod ytm;
 
 use account::{Account, COOKIES};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use jarvis_home_common::{Host, load, normal, random, save, text};
+use jarvis_home_common::{Host, load, normal, now, random, save, text};
 use remote::{
     Playlist, Remote, SearchFilter, SearchItem, SearchPage, Stream, Track,
     normalize_playlist_id, playlist_id_from_url, valid_id, video_id,
@@ -17,10 +19,10 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::{Read, Write},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -36,6 +38,111 @@ const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(300);
 // Per-page timeout for chunked/background playlist pagination.
 const PAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CONTINUATION_PAGES: usize = 200;
+const RADIO_DEDUP_TTL: Duration = Duration::from_secs(21600); // 6h
+const IDLE_EVICT_TTL: Duration = Duration::from_secs(21600); // 6h
+
+#[derive(Clone, Debug)]
+struct DjConfig {
+    default_music_mode: String,
+    dj_token: String,
+    dj_port: u16,
+    ytm_brand_page_id: String,
+}
+
+impl Default for DjConfig {
+    fn default() -> Self {
+        Self {
+            default_music_mode: "Супермикс".into(),
+            dj_token: String::new(),
+            dj_port: dj_http::DEFAULT_DJ_PORT,
+            ytm_brand_page_id: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RadioSession {
+    pub source_label: String,
+    pub playlist_id: String,
+    pub params: String,
+    pub continuation: String,
+    pub chips: Vec<ytm::TunerChip>,
+    pub active_chip: String,
+    pub played_at: HashMap<String, Instant>,
+    pub tier_b_discover: bool,
+}
+
+impl RadioSession {
+    pub fn new(
+        source_label: String,
+        playlist_id: String,
+        params: String,
+        continuation: String,
+        chips: Vec<ytm::TunerChip>,
+        tier_b_discover: bool,
+    ) -> Self {
+        let active_chip = chips
+            .iter()
+            .find(|c| c.selected)
+            .map(|c| c.label.clone())
+            .unwrap_or_default();
+        Self {
+            source_label,
+            playlist_id,
+            params,
+            continuation,
+            chips,
+            active_chip,
+            played_at: HashMap::new(),
+            tier_b_discover,
+        }
+    }
+
+    pub fn prune_expired(&mut self) {
+        self.played_at
+            .retain(|_, at| at.elapsed() < RADIO_DEDUP_TTL);
+    }
+
+    pub fn is_recently_played(&self, id: &str) -> bool {
+        self.played_at
+            .get(id)
+            .is_some_and(|at| at.elapsed() < RADIO_DEDUP_TTL)
+    }
+
+    pub fn mark_played(&mut self, id: &str) {
+        if !id.is_empty() {
+            self.prune_expired();
+            self.played_at.insert(id.to_string(), Instant::now());
+        }
+    }
+
+    pub fn filter_new(&mut self, tracks: Vec<Track>, exclude: &HashSet<String>) -> Vec<Track> {
+        self.prune_expired();
+        let mut seen = HashSet::new();
+        tracks
+            .into_iter()
+            .filter(|t| {
+                !exclude.contains(&t.id)
+                    && !self.is_recently_played(&t.id)
+                    && seen.insert(t.id.clone())
+            })
+            .collect()
+    }
+
+    pub fn find_chip(&self, preset: &str, genre: Option<&str>) -> Option<&ytm::TunerChip> {
+        if preset == "genre" {
+            let needle = genre.unwrap_or("").trim().to_lowercase();
+            if needle.is_empty() {
+                return self.chips.iter().find(|c| c.preset == "genre");
+            }
+            return self
+                .chips
+                .iter()
+                .find(|c| c.label.to_lowercase().contains(&needle));
+        }
+        self.chips.iter().find(|c| c.preset == preset)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum SyncState {
@@ -159,6 +266,8 @@ struct State {
     repeat_all: bool,
     playlist: bool,
     shorts: Option<ShortsSearch>,
+    radio_session: Option<RadioSession>,
+    preloaded: Option<(String, Stream)>,
     paused_seek: bool,
     played: VecDeque<Track>,
     back: Vec<Track>,
@@ -376,12 +485,17 @@ pub struct Youtube {
     ready: OnceCell<()>,
     request: AsyncMutex<()>,
     shorts_refill: AsyncMutex<()>,
+    radio_refill: AsyncMutex<()>,
     library_cache: AsyncMutex<LibraryCache>,
+    ytm_catalog: AsyncMutex<Option<ytm::CatalogCache>>,
     liked_init_lock: AsyncMutex<()>,
     playlist_init_lock: AsyncMutex<()>,
     liked_notify: Arc<Notify>,
     playlist_notify: Arc<Notify>,
     save_lock: Arc<AsyncMutex<()>>,
+    dj_config: Mutex<DjConfig>,
+    dj_server: Mutex<Option<dj_http::DjServer>>,
+    self_weak: Mutex<Option<Weak<Self>>>,
     wake: Notify,
     closed: AtomicBool,
     gain: AtomicU32,
@@ -405,12 +519,17 @@ impl Youtube {
             ready: OnceCell::default(),
             request: AsyncMutex::default(),
             shorts_refill: AsyncMutex::default(),
+            radio_refill: AsyncMutex::default(),
             library_cache: AsyncMutex::default(),
+            ytm_catalog: AsyncMutex::default(),
             liked_init_lock: AsyncMutex::default(),
             playlist_init_lock: AsyncMutex::default(),
             liked_notify: Arc::new(Notify::new()),
             playlist_notify: Arc::new(Notify::new()),
             save_lock: Arc::new(AsyncMutex::default()),
+            dj_config: Mutex::default(),
+            dj_server: Mutex::default(),
+            self_weak: Mutex::default(),
             wake: Notify::new(),
             closed: AtomicBool::new(false),
             gain: AtomicU32::new(0.475f32.to_bits()),
@@ -423,6 +542,55 @@ impl Youtube {
         self.sponsorblock.configure(settings);
         self.music_first.store(settings.get("music_first").and_then(Value::as_bool).unwrap_or(false), Ordering::Release);
         self.uncensored_enabled.store(settings.get("uncensored_enabled").and_then(Value::as_bool).unwrap_or(false), Ordering::Release);
+        {
+            let mut cfg = self.dj_config.lock().unwrap();
+            if let Some(mode) = settings.get("default_music_mode").and_then(Value::as_str)
+                && !mode.trim().is_empty()
+            {
+                cfg.default_music_mode = mode.trim().to_string();
+            }
+            if let Some(tok) = settings.get("dj_token").and_then(Value::as_str) {
+                cfg.dj_token = tok.trim().to_string();
+            }
+            if let Some(port) = settings.get("dj_port").and_then(Value::as_u64) {
+                cfg.dj_port = port.clamp(1024, 65535) as u16;
+            }
+            if let Some(pid) = settings.get("ytm_brand_page_id").and_then(Value::as_str) {
+                cfg.ytm_brand_page_id = pid.trim().to_string();
+            }
+        }
+        if let Some(arc) = self.self_weak.lock().unwrap().as_ref().and_then(Weak::upgrade) {
+            arc.sync_dj_server();
+        }
+    }
+
+    fn sync_dj_server(self: &Arc<Self>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let (token, port) = {
+            let cfg = self.dj_config.lock().unwrap();
+            (cfg.dj_token.clone(), cfg.dj_port)
+        };
+        let mut guard = self.dj_server.lock().unwrap();
+        let unchanged = guard
+            .as_ref()
+            .is_some_and(|srv| srv.token == token && srv.port == port);
+        if unchanged {
+            return;
+        }
+        if let Some(old) = guard.take() {
+            old.stop();
+        }
+        if token.is_empty() {
+            return;
+        }
+        let service = Arc::clone(self);
+        let handler: dj_http::DjHandler = Arc::new(move |path, body| {
+            let service = Arc::clone(&service);
+            Box::pin(async move { service.handle_dj_http(&path, &body).await })
+        });
+        *guard = Some(dj_http::spawn_dj_server(port, token, handler));
     }
 
     async fn init(&self) -> Result<(), String> {
@@ -466,6 +634,8 @@ impl Youtube {
     }
 
     pub fn watch(self: &Arc<Self>) {
+        *self.self_weak.lock().unwrap() = Some(Arc::downgrade(self));
+        self.sync_dj_server();
         let warm_weak = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -503,8 +673,8 @@ impl Youtube {
                 } else {
                     tokio::select! {
                         _ = service.wake.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(1800)) => {
-                            service.remote.evict_idle(Duration::from_secs(1800)).await;
+                        _ = tokio::time::sleep(IDLE_EVICT_TTL) => {
+                            service.remote.evict_idle(IDLE_EVICT_TTL).await;
                         }
                     }
                 }
@@ -521,6 +691,9 @@ impl Youtube {
 
     pub async fn stop(&self) {
         self.closed.store(true, Ordering::Release);
+        if let Some(srv) = self.dj_server.lock().unwrap().take() {
+            srv.stop();
+        }
         self.wake.notify_one();
         self.account.close();
         self.halt(false).await;
@@ -980,6 +1153,23 @@ impl Youtube {
         let mut force_tv = false;
         let mut finished_selection = None;
         while let Some(track) = pending.pop_front() {
+            let preloaded_stream = if stream.is_none() {
+                let mut st = self.state.lock().unwrap();
+                if st
+                    .preloaded
+                    .as_ref()
+                    .is_some_and(|(id, s)| id == &track.id && s.ready.elapsed() < Duration::from_secs(1800))
+                {
+                    st.preloaded.take().map(|(_, s)| s)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if stream.is_none() && preloaded_stream.is_some() {
+                stream = preloaded_stream;
+            }
             let reused_stream = stream.is_some();
             let resolved = if let Some(ready) = stream.take() {
                 Ok((track, ready, None))
@@ -1065,6 +1255,12 @@ impl Youtube {
                 avail
             );
             let repeat_source = source.clone();
+            let scrobble_playback_url = source.playback_url.clone();
+            let scrobble_watchtime_url = source.watchtime_url.clone();
+            let scrobble_duration = source.duration;
+            let scrobble_cpn = ytm::generate_cpn();
+            let mut play_started: Option<Instant> = None;
+            let mut scrobbled_15s = false;
             let mut sent = false;
             struct AbortOnDrop(Option<JoinHandle<()>>);
             impl Drop for AbortOnDrop {
@@ -1097,6 +1293,12 @@ impl Youtube {
                         }
                         let first = !sent;
                         sent = true;
+                        if first {
+                            play_started = Some(Instant::now());
+                            if let Some(rs) = state.radio_session.as_mut() {
+                                rs.mark_played(&track.id);
+                            }
+                        }
                         state.phase = Phase::Playing;
                         state.pos = pos;
                         let save_bytes = if state
@@ -1112,6 +1314,19 @@ impl Youtube {
                     if let Some(bytes) = save_bytes {
                         self.persist_progress_bg(bytes);
                     }
+                    if !scrobbled_15s
+                        && play_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
+                    {
+                        scrobbled_15s = true;
+                        let service = self.clone();
+                        let pb = scrobble_playback_url.clone();
+                        let wt = scrobble_watchtime_url.clone();
+                        let cpn = scrobble_cpn.clone();
+                        let dur = scrobble_duration;
+                        tokio::spawn(async move {
+                            service.scrobble_engagement(pb, wt, cpn, pos.max(15.0), dur).await;
+                        });
+                    }
                     if first {
                         self.wake.notify_one();
                         if !self.state.lock().unwrap().liked_loaded {
@@ -1126,6 +1341,13 @@ impl Youtube {
                                 if let Err(err) = service.refill_shorts(generation, 2).await {
                                     log::debug!("YouTube: не удалось подгрузить Shorts: {err}");
                                 }
+                            });
+                        }
+                        {
+                            let service = self.clone();
+                            tokio::spawn(async move {
+                                service.refill_radio_session(generation, 5).await;
+                                service.preload_next_track(generation).await;
                             });
                         }
                         if needs_related {
@@ -1196,6 +1418,16 @@ impl Youtube {
                     continue;
                 }
                 Ok(()) => {
+                    if scrobbled_15s
+                        && let Some(wt) = scrobble_watchtime_url.clone()
+                    {
+                        let service = self.clone();
+                        let cpn = scrobble_cpn.clone();
+                        let dur = scrobble_duration;
+                        tokio::spawn(async move {
+                            service.scrobble_engagement(None, Some(wt), cpn, dur, dur).await;
+                        });
+                    }
                     last.clear();
                     retries = 0;
                     preplay_skips = 0;
@@ -1230,6 +1462,7 @@ impl Youtube {
             if let Err(err) = self.refill_shorts(generation, 0).await {
                 log::warn!("YouTube: не удалось подгрузить Shorts: {err}");
             }
+            self.refill_radio_session(generation, 1).await;
             let radio = self.radio().await;
             let (next, related_end, candidates) = {
                 let mut state = self.state.lock().unwrap();
@@ -1403,6 +1636,11 @@ impl Youtube {
         let mut history_step = false;
         let (tracks, start) = match op {
             "play" => {
+                if args["autoplay"] == true {
+                    drop(lock);
+                    let track = self.dj_play_autoplay().await?;
+                    return Ok(json!(track));
+                }
                 if let Some(pid) = playlist_id_from_url(&query) {
                     drop(lock);
                     let res = self.play_playlist_op(&json!({"id": pid})).await?;
@@ -1538,6 +1776,8 @@ impl Youtube {
                 state.played.clear();
                 state.playlist = false;
                 state.shorts = None;
+                state.radio_session = None;
+                state.preloaded = None;
                 state.repeat_all = false;
                 state.queue.clear();
                 state.related.clear();
@@ -1799,6 +2039,7 @@ impl Youtube {
     async fn command(self: &Arc<Self>, op: &str, args: &Value) -> Result<Value, String> {
         match op {
             "state" => Ok(Value::Null),
+            "context" => Ok(self.dj_info(&json!({"scope": "all"})).await),
             "snapshot" => {
                 let radio = self.radio().await;
                 let state = self.state.lock().unwrap();
@@ -1941,7 +2182,11 @@ impl Youtube {
                 if state.queue.len() >= 100 {
                     return Err("Очередь заполнена".into());
                 }
-                state.queue.push_back(track.clone());
+                if args["position"].as_str() == Some("next") {
+                    state.queue.push_front(track.clone());
+                } else {
+                    state.queue.push_back(track.clone());
+                }
                 Ok(json!(track))
             }
             "like" => self.like_op(args).await,
@@ -1980,6 +2225,8 @@ impl Youtube {
                     .await?;
                 self.account.clear_profile_cache().await;
                 self.library_cache.lock().await.clear();
+                *self.ytm_catalog.lock().await = None;
+                ytm::remove_catalog_cache(&self.ytm_catalog_cache_path());
                 self.liked_notify.notify_waiters();
                 self.playlist_notify.notify_waiters();
                 self.remove_liked_disk_cache();
@@ -1993,6 +2240,8 @@ impl Youtube {
                 self.account.clear_cookies()?;
                 self.account.clear_profile_cache().await;
                 self.library_cache.lock().await.clear();
+                *self.ytm_catalog.lock().await = None;
+                ytm::remove_catalog_cache(&self.ytm_catalog_cache_path());
                 self.liked_notify.notify_waiters();
                 self.playlist_notify.notify_waiters();
                 self.remove_liked_disk_cache();
@@ -2010,6 +2259,8 @@ impl Youtube {
                 self.account.logout().await?;
                 let _ = self.account.clear_cookies();
                 self.library_cache.lock().await.clear();
+                *self.ytm_catalog.lock().await = None;
+                ytm::remove_catalog_cache(&self.ytm_catalog_cache_path());
                 self.liked_notify.notify_waiters();
                 self.playlist_notify.notify_waiters();
                 self.remove_liked_disk_cache();
@@ -2895,7 +3146,7 @@ impl Youtube {
             return Err("В аккаунте YouTube пока нет понравившихся видео".into());
         }
         let index = args["index"].as_u64().unwrap_or(0) as usize;
-        let shuffle = args["shuffle"] == true;
+        let shuffle = args["shuffle"].as_bool().unwrap_or(true);
         let queue = args["queue"] == true;
         let (started, count) = self.play_track_list(lock, tracks, index, shuffle, queue, None).await?;
         if !queue {
@@ -2910,7 +3161,7 @@ impl Youtube {
         let raw_id = text(&args["id"]).trim().to_string();
         let raw_query = text(&args["query"]).trim().to_string();
         let index = args["index"].as_u64().unwrap_or(0) as usize;
-        let shuffle = args["shuffle"] == true;
+        let shuffle = args["shuffle"].as_bool().unwrap_or(true);
         let queue = args["queue"] == true;
 
         let id = normalize_playlist_id(&raw_id)
@@ -3180,6 +3431,11 @@ impl Youtube {
         {
             let mut st = self.state.lock().unwrap();
             st.liked_ids.remove(&id);
+            st.queue.retain(|t| t.id != id);
+            st.related.retain(|t| t.id != id);
+            if st.preloaded.as_ref().is_some_and(|(pid, _)| pid == &id) {
+                st.preloaded = None;
+            }
             self.wake.notify_one();
         }
         {
@@ -3345,6 +3601,1085 @@ impl Youtube {
             "correction": page.correction,
             "blurred": page.blurred
         }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Personal DJ (YouTube Music WEB_REMIX + Local DJ HTTP API)
+    // -----------------------------------------------------------------------
+
+    fn ytm_catalog_cache_path(&self) -> std::path::PathBuf {
+        self.host.data.join(ytm::YTM_CATALOG_CACHE_FILE)
+    }
+
+    fn music_headers(&self) -> HeaderMap {
+        let page_id = self.dj_config.lock().unwrap().ytm_brand_page_id.clone();
+        let opt = (!page_id.is_empty()).then_some(page_id.as_str());
+        self.account.music_cookie_headers(opt)
+    }
+
+    async fn scrobble_engagement(
+        &self,
+        playback_url: Option<String>,
+        watchtime_url: Option<String>,
+        cpn: String,
+        elapsed_sec: f64,
+        duration_sec: f64,
+    ) {
+        let headers = self.music_headers();
+        if headers.is_empty() {
+            return;
+        }
+        let Ok(client) = self.host.client().await else {
+            return;
+        };
+        if let Some(pb) = playback_url {
+            let _ = ytm::scrobble_playback(&client, &pb, &cpn, headers.clone()).await;
+        }
+        if let Some(wt) = watchtime_url {
+            let _ = ytm::scrobble_watchtime(&client, &wt, &cpn, elapsed_sec, duration_sec, headers)
+                .await;
+        }
+    }
+
+    async fn preload_next_track(&self, generation: u64) {
+        let next_track = {
+            let st = self.state.lock().unwrap();
+            if st.generation != generation {
+                return;
+            }
+            let candidate = st.queue.front().or_else(|| st.related.front()).cloned();
+            match candidate {
+                Some(t)
+                    if st.preloaded.as_ref().is_some_and(|(id, s)| {
+                        id == &t.id && s.ready.elapsed() < Duration::from_secs(1800)
+                    }) =>
+                {
+                    return;
+                }
+                other => other,
+            }
+        };
+        let Some(track) = next_track else {
+            return;
+        };
+        if let Ok((resolved_track, stream, _)) = self.resolve(track, false).await {
+            let mut st = self.state.lock().unwrap();
+            if st.generation == generation {
+                st.preloaded = Some((resolved_track.id, stream));
+            }
+        }
+    }
+
+    async fn refill_radio_session(&self, generation: u64, threshold: usize) {
+        let pending_cont = {
+            let st = self.state.lock().unwrap();
+            if st.generation != generation || st.queue.len() + st.related.len() >= threshold {
+                return;
+            }
+            let Some(rs) = st.radio_session.as_ref() else {
+                return;
+            };
+            if rs.continuation.is_empty() {
+                return;
+            }
+            (rs.playlist_id.clone(), rs.continuation.clone(), rs.tier_b_discover)
+        };
+        let _guard = self.radio_refill.lock().await;
+        let Ok(client) = self.host.client().await else {
+            return;
+        };
+        let headers = self.music_headers();
+        let Ok(page) = ytm::next_radio(
+            &client,
+            &pending_cont.0,
+            None,
+            None,
+            Some(&pending_cont.1),
+            headers,
+        )
+        .await
+        else {
+            return;
+        };
+        let mut st = self.state.lock().unwrap();
+        if st.generation != generation {
+            return;
+        }
+        let mut exclude: HashSet<String> = st
+            .queue
+            .iter()
+            .chain(&st.related)
+            .map(|t| t.id.clone())
+            .collect();
+        if !st.track.id.is_empty() {
+            exclude.insert(st.track.id.clone());
+        }
+        if pending_cont.2 {
+            exclude.extend(st.liked_ids.iter().cloned());
+        }
+        if let Some(rs) = st.radio_session.as_mut() {
+            rs.continuation = page.continuation;
+            if !page.chips.is_empty() {
+                rs.chips = page.chips;
+            }
+            let fresh = rs.filter_new(page.tracks, &exclude);
+            for t in fresh {
+                if st.queue.len() + st.related.len() >= 50 {
+                    break;
+                }
+                st.related.push_back(t);
+            }
+            self.wake.notify_one();
+        }
+    }
+
+    async fn ensure_ytm_catalog(&self, force_refresh: bool) -> ytm::CatalogCache {
+        if !force_refresh {
+            {
+                let guard = self.ytm_catalog.lock().await;
+                if let Some(cat) = guard.as_ref().filter(|c| c.is_fresh()) {
+                    return cat.clone();
+                }
+            }
+            if let Some(disk) = ytm::load_catalog_cache(&self.ytm_catalog_cache_path()) {
+                *self.ytm_catalog.lock().await = Some(disk.clone());
+                return disk;
+            }
+        }
+
+        let headers = self.music_headers();
+        let has_music_cookies = !headers.is_empty();
+        let Ok(client) = self.host.client().await else {
+            return ytm::CatalogCache::default();
+        };
+
+        let home = ytm::fetch_home(&client, headers.clone(), None)
+            .await
+            .unwrap_or_default();
+        let cookies_expired = has_music_cookies && home.logged_out;
+        let authed = has_music_cookies && !cookies_expired;
+
+        let (mg_moods, mg_seasonal) = ytm::fetch_moods_and_genres(&client, headers.clone())
+            .await
+            .unwrap_or_default();
+        let moods = ytm::merge_mood_chips(home.moods, mg_moods);
+        let mut seasonal = home.seasonal;
+        for s in mg_seasonal {
+            if !seasonal.iter().any(|x| x.title.eq_ignore_ascii_case(&s.title)) {
+                seasonal.push(s);
+            }
+        }
+
+        let playlists = if authed {
+            ytm::fetch_liked_playlists(&client, headers)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let cache = ytm::CatalogCache {
+            fetched_at_unix: (now() / 1000).max(0) as u64,
+            authed,
+            cookies_expired,
+            mixes: home.mixes,
+            moods,
+            seasonal,
+            playlists,
+            editorial: home.editorial,
+        };
+        ytm::save_catalog_cache(&self.ytm_catalog_cache_path(), &cache);
+        *self.ytm_catalog.lock().await = Some(cache.clone());
+        cache
+    }
+
+    async fn handle_dj_http(self: &Arc<Self>, path: &str, body: &Value) -> (u16, Value) {
+        if let Err(e) = self.init().await {
+            return (500, json!({"ok": false, "error": e}));
+        }
+        match path {
+            "/dj/play" => match self.dj_play(body).await {
+                Ok(v) => (200, v),
+                Err(e) => (400, json!({"ok": false, "error": e})),
+            },
+            "/dj/tune" => match self.dj_tune(body).await {
+                Ok(v) => (200, v),
+                Err(e) => (400, json!({"ok": false, "error": e})),
+            },
+            "/dj/info" => (200, self.dj_info(body).await),
+            _ => (404, json!({"ok": false, "error": "not found"})),
+        }
+    }
+
+    async fn dj_play_autoplay(self: &Arc<Self>) -> Result<Track, String> {
+        let mode_setting = self.dj_config.lock().unwrap().default_music_mode.clone();
+        let (mode, apply_discover_chip) = match mode_setting.as_str() {
+            "Рекомендации для вас" => ("discover", false),
+            "Супермикс: больше нового" => ("supermix", true),
+            _ => ("supermix", false),
+        };
+        let res = self
+            .dj_play(&json!({
+                "mode": mode,
+                "autoplay_rotate_top5": true,
+                "apply_discover_chip": apply_discover_chip
+            }))
+            .await?;
+        let track: Track =
+            serde_json::from_value(res["track"].clone()).map_err(|_| "Не удалось запустить музыку")?;
+        Ok(track)
+    }
+
+    async fn start_radio_tracks(
+        self: &Arc<Self>,
+        mut tracks: Vec<Track>,
+        source_label: String,
+        playlist_id: String,
+        params: String,
+        continuation: String,
+        chips: Vec<ytm::TunerChip>,
+        tier_b_discover: bool,
+        shuffle: bool,
+        rotate_top5: bool,
+        queue_position: &str,
+    ) -> Result<Track, String> {
+        if tracks.is_empty() {
+            return Err("Не удалось подобрать треки".into());
+        }
+        if shuffle {
+            shuffle_tracks(&mut tracks);
+        } else if rotate_top5 && tracks.len() > 1 {
+            let cap = tracks.len().min(5);
+            let idx = random::<4>()
+                .map(|b| (u32::from_le_bytes(b) as usize) % cap)
+                .unwrap_or(0);
+            if idx > 0 {
+                tracks.rotate_left(idx);
+            }
+        }
+
+        if queue_position == "next" || queue_position == "end" {
+            let first = tracks[0].clone();
+            let mut st = self.state.lock().unwrap();
+            let avail = 100usize.saturating_sub(st.queue.len());
+            if avail == 0 {
+                return Err("Очередь заполнена".into());
+            }
+            let take_n = tracks.len().min(avail);
+            if queue_position == "next" {
+                for t in tracks.into_iter().take(take_n).rev() {
+                    st.queue.push_front(t);
+                }
+            } else {
+                for t in tracks.into_iter().take(take_n) {
+                    st.queue.push_back(t);
+                }
+            }
+            self.wake.notify_one();
+            return Ok(first);
+        }
+
+        let lock = self.request.lock().await;
+        let first = tracks.remove(0);
+        let mut session = RadioSession::new(
+            source_label,
+            playlist_id,
+            params,
+            continuation,
+            chips,
+            tier_b_discover,
+        );
+        session.mark_played(&first.id);
+
+        self.state.lock().unwrap().remember_previous();
+        let (_, generation) = self.halt(false).await;
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.generation == generation {
+                st.personal = false;
+                st.playlist = false;
+                st.shorts = None;
+                st.repeat_all = false;
+                st.played.clear();
+                st.queue.clear();
+                st.preloaded = None;
+                st.related = tracks.into();
+                st.radio_session = Some(session);
+            }
+        }
+        let finished = self.launch(generation, vec![first], 0.0, None, false, false, false);
+        drop(lock);
+        finished.await.map_err(|_| "Воспроизведение отменено")?
+    }
+
+    async fn dj_play(self: &Arc<Self>, body: &Value) -> Result<Value, String> {
+        let mode = body["mode"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Не указан режим воспроизведения (mode)")?;
+        let query = body["query"].as_str().unwrap_or("").trim();
+        let mood = body["mood"].as_str().unwrap_or("").trim();
+        let mix_index = body["mix_index"].as_u64().map(|n| n as u8);
+        let shuffle = body["shuffle"].as_bool();
+        let queue_position = body["queue_position"].as_str().unwrap_or("now");
+        let keep_talking = body["keep_talking"] == true;
+        let rotate_top5 = body["autoplay_rotate_top5"] == true;
+        let apply_discover_chip = body["apply_discover_chip"] == true;
+        let close_dialog = !keep_talking;
+
+        let headers = self.music_headers();
+        let client = self.host.client().await?;
+
+        match mode {
+            "supermix" | "discover" | "new_releases" | "replay" | "my_mix" => {
+                let catalog = self.ensure_ytm_catalog(false).await;
+                let target_mix = if mode == "my_mix" {
+                    let idx = mix_index.unwrap_or(1).clamp(1, 6);
+                    catalog
+                        .mixes
+                        .iter()
+                        .find(|m| m.key == "my_mix" && m.mix_index == Some(idx))
+                        .cloned()
+                } else {
+                    catalog.mixes.iter().find(|m| m.key == mode).cloned()
+                };
+
+                let mut page_opt = None;
+                let mut source_label = match mode {
+                    "supermix" => "Мой супермикс".to_string(),
+                    "discover" => "Рекомендации для вас".to_string(),
+                    "new_releases" => "Микс новых релизов".to_string(),
+                    "replay" => "Риплей Микс".to_string(),
+                    "my_mix" => format!("Мой микс {}", mix_index.unwrap_or(1).clamp(1, 6)),
+                    _ => "Микс".to_string(),
+                };
+                let mut tier_b_discover = false;
+
+                if catalog.authed {
+                    let pid = target_mix
+                        .as_ref()
+                        .map(|m| m.playlist_id.as_str())
+                        .or_else(|| (mode == "supermix").then_some(ytm::SUPERMIX_PLAYLIST_ID));
+                    if let Some(m) = target_mix.as_ref() {
+                        source_label = m.title.clone();
+                    }
+                    if let Some(pid) = pid
+                        && let Ok(mut page) =
+                            ytm::next_radio(&client, pid, None, None, None, headers.clone()).await
+                        && !page.tracks.is_empty()
+                    {
+                        if apply_discover_chip
+                            && let Some(chip) = page.chips.iter().find(|c| c.preset == "discover")
+                            && let Ok(tuned) = ytm::next_radio(
+                                &client,
+                                &chip.playlist_id,
+                                None,
+                                Some(&chip.params),
+                                None,
+                                headers.clone(),
+                            )
+                            .await
+                            && !tuned.tracks.is_empty()
+                        {
+                            page = tuned;
+                            source_label = "Супермикс: больше нового".into();
+                        }
+                        page_opt = Some(page);
+                    }
+                }
+
+                if page_opt.is_none() {
+                    // Tier B multi-seed fallback from local liked-cache.json.gz
+                    let liked = self.load_liked_disk_cache().unwrap_or_default();
+                    let liked_ids: HashSet<String> = liked.iter().map(|t| t.id.clone()).collect();
+                    let is_discover = mode == "discover" || apply_discover_chip;
+                    if !liked.is_empty()
+                        && let Ok(page) =
+                            ytm::fetch_tier_b_radio(&client, &liked, is_discover, &liked_ids).await
+                    {
+                        tier_b_discover = is_discover;
+                        if is_discover {
+                            source_label = "Рекомендации по лайкам".into();
+                        } else {
+                            source_label = "Микс по твоим лайкам".into();
+                        }
+                        page_opt = Some(page);
+                    } else if let Some(ed) = catalog.editorial.first()
+                        && let Ok(page) =
+                            ytm::next_radio(&client, &ed.playlist_id, None, None, None, HeaderMap::new()).await
+                        && !page.tracks.is_empty()
+                    {
+                        source_label = ed.title.clone();
+                        page_opt = Some(page);
+                    }
+                }
+
+                let page = page_opt.ok_or("Не удалось загрузить персональный микс YouTube Music")?;
+                let track = self
+                    .start_radio_tracks(
+                        page.tracks,
+                        source_label.clone(),
+                        page.playlist_id,
+                        String::new(),
+                        page.continuation,
+                        page.chips,
+                        tier_b_discover,
+                        shuffle.unwrap_or(false),
+                        rotate_top5,
+                        queue_position,
+                    )
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "reply": format!("Включаю {source_label}: {} — {}", track.author, track.title),
+                    "track": track,
+                    "source_label": source_label,
+                    "close_dialog": close_dialog
+                }))
+            }
+            "mood" => {
+                let mood_key = if !mood.is_empty() {
+                    ytm::normalize_mood_key(mood).unwrap_or(mood)
+                } else if !query.is_empty() {
+                    ytm::normalize_mood_key(query).unwrap_or("energy")
+                } else {
+                    return Err("Укажите настроение (mood)".into());
+                };
+                let label_ru = ytm::mood_russian_label(mood_key);
+                let catalog = self.ensure_ytm_catalog(false).await;
+                let mut playlist_opt: Option<(String, String)> = None;
+
+                if let Some(chip) = catalog.moods.iter().find(|m| m.key == mood_key) {
+                    if let Some(m) = chip.mixes.first() {
+                        playlist_opt = Some((m.playlist_id.clone(), m.title.clone()));
+                    } else if !chip.params.is_empty() {
+                        if chip.browse_id == "FEmusic_moods_and_genres_category" {
+                            if let Ok(list) =
+                                ytm::fetch_mood_category(&client, &chip.params, headers.clone())
+                                    .await
+                                && let Some(first) = list.first()
+                            {
+                                playlist_opt =
+                                    Some((first.playlist_id.clone(), first.title.clone()));
+                            }
+                        } else if let Ok(mood_home) =
+                            ytm::fetch_home(&client, headers.clone(), Some(&chip.params)).await
+                        {
+                            if let Some(first) =
+                                mood_home.mixes.first().or_else(|| mood_home.editorial.first())
+                            {
+                                playlist_opt =
+                                    Some((first.playlist_id.clone(), first.title.clone()));
+                            }
+                        }
+                    }
+                }
+                if playlist_opt.is_none() {
+                    if let Ok(list) =
+                        ytm::search_featured_playlists(&client, label_ru, headers.clone()).await
+                        && let Some(first) = list.first()
+                    {
+                        playlist_opt = Some((first.playlist_id.clone(), first.title.clone()));
+                    }
+                }
+                let (pid, title) =
+                    playlist_opt.ok_or_else(|| format!("Не нашёл микс для настроения «{label_ru}»"))?;
+                let page = ytm::next_radio(&client, &pid, None, None, None, headers).await?;
+                let source_label = if title.is_empty() {
+                    format!("Настроение: {label_ru}")
+                } else {
+                    title
+                };
+                let track = self
+                    .start_radio_tracks(
+                        page.tracks,
+                        source_label.clone(),
+                        page.playlist_id,
+                        String::new(),
+                        page.continuation,
+                        page.chips,
+                        false,
+                        shuffle.unwrap_or(false),
+                        false,
+                        queue_position,
+                    )
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "reply": format!("Включаю {source_label}: {} — {}", track.author, track.title),
+                    "track": track,
+                    "source_label": source_label,
+                    "close_dialog": close_dialog
+                }))
+            }
+            "seasonal" => {
+                let catalog = self.ensure_ytm_catalog(false).await;
+                let needle = query.to_lowercase();
+                let mut target: Option<(String, String)> = None;
+                for shelf in &catalog.seasonal {
+                    if !needle.is_empty() && !shelf.title.to_lowercase().contains(&needle) {
+                        continue;
+                    }
+                    if let Some(pl) = shelf.playlists.first() {
+                        target = Some((pl.playlist_id.clone(), pl.title.clone()));
+                        break;
+                    }
+                    if !shelf.params.is_empty()
+                        && let Ok(list) =
+                            ytm::fetch_mood_category(&client, &shelf.params, headers.clone()).await
+                        && let Some(pl) = list.first()
+                    {
+                        target = Some((pl.playlist_id.clone(), pl.title.clone()));
+                        break;
+                    }
+                }
+                if target.is_none() {
+                    let q = if query.is_empty() {
+                        "новогодняя музыка"
+                    } else {
+                        query
+                    };
+                    if let Ok(list) = ytm::search_featured_playlists(&client, q, headers.clone()).await
+                        && let Some(pl) = list.first()
+                    {
+                        target = Some((pl.playlist_id.clone(), pl.title.clone()));
+                    }
+                }
+                let (pid, title) = target.ok_or("Не нашёл сезонную подборку")?;
+                let page = ytm::next_radio(&client, &pid, None, None, None, headers).await?;
+                let track = self
+                    .start_radio_tracks(
+                        page.tracks,
+                        title.clone(),
+                        page.playlist_id,
+                        String::new(),
+                        page.continuation,
+                        page.chips,
+                        false,
+                        shuffle.unwrap_or(false),
+                        false,
+                        queue_position,
+                    )
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "reply": format!("Включаю {title}: {} — {}", track.author, track.title),
+                    "track": track,
+                    "source_label": title,
+                    "close_dialog": close_dialog
+                }))
+            }
+            "track_radio" => {
+                if query.is_empty() {
+                    return Err("Укажите трек для радио".into());
+                }
+                let songs = ytm::search_songs(&client, query, headers.clone()).await?;
+                let seed = songs.into_iter().next().ok_or("Трек не найден в YouTube Music")?;
+                let rdamvm = format!("RDAMVM{}", seed.id);
+                let page = ytm::next_radio(&client, &rdamvm, Some(&seed.id), None, None, headers).await?;
+                let source_label = format!("Радио по треку {}", seed.title);
+                let mut tracks = page.tracks;
+                if tracks.is_empty() {
+                    tracks.push(seed.clone());
+                }
+                let track = self
+                    .start_radio_tracks(
+                        tracks,
+                        source_label.clone(),
+                        page.playlist_id,
+                        String::new(),
+                        page.continuation,
+                        page.chips,
+                        false,
+                        shuffle.unwrap_or(false),
+                        false,
+                        queue_position,
+                    )
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "reply": format!("Запустил радио по «{}»", seed.title),
+                    "track": track,
+                    "source_label": source_label,
+                    "close_dialog": close_dialog
+                }))
+            }
+            "artist_radio" | "artist_shuffle" => {
+                if query.is_empty() {
+                    return Err("Укажите исполнителя".into());
+                }
+                let is_shuffle = mode == "artist_shuffle";
+                let mixes = ytm::search_artist_mixes(&client, query, headers.clone()).await?;
+                let (pid, artist_name) = if let Some(am) = mixes {
+                    let pid = if is_shuffle {
+                        am.shuffle_playlist_id.or(am.radio_playlist_id)
+                    } else {
+                        am.radio_playlist_id.or(am.shuffle_playlist_id)
+                    };
+                    if let Some(pid) = pid {
+                        (pid, if am.artist_name.is_empty() { query.to_string() } else { am.artist_name })
+                    } else {
+                        let songs = ytm::search_songs(&client, query, headers.clone()).await?;
+                        let seed = songs.into_iter().next().ok_or("Исполнитель не найден")?;
+                        (format!("RDAMVM{}", seed.id), query.to_string())
+                    }
+                } else {
+                    let songs = ytm::search_songs(&client, query, headers.clone()).await?;
+                    let seed = songs.into_iter().next().ok_or("Исполнитель не найден")?;
+                    (format!("RDAMVM{}", seed.id), query.to_string())
+                };
+                let page = ytm::next_radio(&client, &pid, None, None, None, headers).await?;
+                let source_label = if is_shuffle {
+                    format!("Треки {artist_name} вперемешку")
+                } else {
+                    format!("Радио {artist_name}")
+                };
+                let track = self
+                    .start_radio_tracks(
+                        page.tracks,
+                        source_label.clone(),
+                        page.playlist_id,
+                        String::new(),
+                        page.continuation,
+                        page.chips,
+                        false,
+                        shuffle.unwrap_or(is_shuffle),
+                        false,
+                        queue_position,
+                    )
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "reply": format!("Включаю {source_label}: {}", track.title),
+                    "track": track,
+                    "source_label": source_label,
+                    "close_dialog": close_dialog
+                }))
+            }
+            "album" => {
+                if query.is_empty() {
+                    return Err("Укажите название альбома".into());
+                }
+                let (pid, title) = ytm::search_album(&client, query, headers.clone())
+                    .await?
+                    .ok_or("Альбом не найден в YouTube Music")?;
+                let page = ytm::next_radio(&client, &pid, None, None, None, headers).await?;
+                let source_label = if title.is_empty() {
+                    format!("Альбом {query}")
+                } else {
+                    format!("Альбом «{title}»")
+                };
+                let track = self
+                    .start_radio_tracks(
+                        page.tracks,
+                        source_label.clone(),
+                        page.playlist_id,
+                        String::new(),
+                        page.continuation,
+                        page.chips,
+                        false,
+                        shuffle.unwrap_or(false),
+                        false,
+                        queue_position,
+                    )
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "reply": format!("Включаю {source_label}: {}", track.title),
+                    "track": track,
+                    "source_label": source_label,
+                    "close_dialog": close_dialog
+                }))
+            }
+            "playlist" | "playlist_radio" => {
+                if query.is_empty() {
+                    return Err("Укажите название плейлиста".into());
+                }
+                if mode == "playlist" && queue_position == "now" {
+                    if let Ok(res) = self
+                        .play_playlist_op(&json!({
+                            "query": query,
+                            "shuffle": shuffle.unwrap_or(false)
+                        }))
+                        .await
+                    {
+                        let title = res["playlist"].as_str().unwrap_or(query);
+                        let source_label = if title.is_empty() {
+                            format!("Плейлист «{query}»")
+                        } else {
+                            format!("Плейлист «{title}»")
+                        };
+                        return Ok(json!({
+                            "ok": true,
+                            "reply": format!("Включаю {source_label}"),
+                            "track": res["track"],
+                            "source_label": source_label,
+                            "close_dialog": close_dialog
+                        }));
+                    }
+                }
+                let catalog = self.ensure_ytm_catalog(false).await;
+                let matched_saved = match_saved_playlist(&catalog.playlists, query).cloned();
+                let (pid, title) = if let Some(pl) = matched_saved {
+                    let target_pid = if mode == "playlist_radio" {
+                        format!("RDAMPL{}", pl.id)
+                    } else {
+                        pl.id
+                    };
+                    (target_pid, pl.title)
+                } else {
+                    let featured =
+                        ytm::search_featured_playlists(&client, query, headers.clone()).await?;
+                    let first = featured.into_iter().next().ok_or("Плейлист не найден")?;
+                    (first.playlist_id, first.title)
+                };
+                let page = ytm::next_radio(&client, &pid, None, None, None, headers).await?;
+                let source_label = if mode == "playlist_radio" {
+                    format!("Радио по плейлисту «{title}»")
+                } else {
+                    format!("Плейлист «{title}»")
+                };
+                let track = self
+                    .start_radio_tracks(
+                        page.tracks,
+                        source_label.clone(),
+                        page.playlist_id,
+                        String::new(),
+                        page.continuation,
+                        page.chips,
+                        false,
+                        shuffle.unwrap_or(false),
+                        false,
+                        queue_position,
+                    )
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "reply": format!("Включаю {source_label}: {}", track.title),
+                    "track": track,
+                    "source_label": source_label,
+                    "close_dialog": close_dialog
+                }))
+            }
+            "liked" => {
+                let res = self
+                    .play_liked_op(&json!({
+                        "shuffle": shuffle.unwrap_or(true),
+                        "queue": queue_position != "now"
+                    }))
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "reply": "Включаю твои понравившиеся треки",
+                    "track": res["track"],
+                    "source_label": "Понравившиеся",
+                    "close_dialog": close_dialog
+                }))
+            }
+            "song" => {
+                if query.is_empty() {
+                    return Err("Укажите название трека".into());
+                }
+                let mut songs = ytm::search_songs(&client, query, headers).await?;
+                if songs.is_empty() {
+                    songs = self.search(query, false).await?;
+                }
+                let first = songs.into_iter().next().ok_or("Трек не найден")?;
+                let track = self
+                    .start_radio_tracks(
+                        vec![first.clone()],
+                        "Поиск песни".into(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                        false,
+                        false,
+                        false,
+                        queue_position,
+                    )
+                    .await?;
+                let reply = if queue_position == "next" {
+                    format!("Поставил следующим: {} — {}", track.author, track.title)
+                } else if queue_position == "end" {
+                    format!("Добавил в очередь: {} — {}", track.author, track.title)
+                } else {
+                    format!("Включаю {} — {}", track.author, track.title)
+                };
+                Ok(json!({
+                    "ok": true,
+                    "reply": reply,
+                    "track": track,
+                    "source_label": "Поиск песни",
+                    "close_dialog": close_dialog
+                }))
+            }
+            "video" => {
+                if query.is_empty() {
+                    return Err("Укажите запрос для поиска видео".into());
+                }
+                let tracks = self.search(query, false).await?;
+                let first = tracks.into_iter().next().ok_or("Видео не найдено")?;
+                let track = self
+                    .start_radio_tracks(
+                        vec![first],
+                        "Видео YouTube".into(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                        false,
+                        false,
+                        false,
+                        queue_position,
+                    )
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "reply": format!("Включаю «{}»", track.title),
+                    "track": track,
+                    "source_label": "Видео YouTube",
+                    "close_dialog": close_dialog
+                }))
+            }
+            _ => Err(format!("Неизвестный режим: {mode}")),
+        }
+    }
+
+    async fn dj_tune(self: &Arc<Self>, body: &Value) -> Result<Value, String> {
+        let preset = body["preset"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Укажите пресет тюнера (preset)")?;
+        let valid_preset = matches!(
+            preset,
+            "all"
+                | "familiar"
+                | "popular"
+                | "discover"
+                | "deep_cuts"
+                | "party"
+                | "workout"
+                | "focus"
+                | "2010s"
+                | "2020s"
+                | "genre"
+        );
+        if !valid_preset {
+            return Err(format!("Неизвестный пресет тюнера: {preset}"));
+        }
+        let genre = body["genre"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let switch_now = body["switch_now"].as_bool().unwrap_or(true);
+        let keep_talking = body["keep_talking"] == true;
+        let close_dialog = !keep_talking;
+
+        let chip = {
+            let st = self.state.lock().unwrap();
+            let rs = st
+                .radio_session
+                .as_ref()
+                .ok_or("Сейчас не активна радио-сессия YouTube Music")?;
+            rs.find_chip(preset, genre)
+                .cloned()
+                .ok_or("Подходящий фильтр тюнера недоступен для текущего микса")?
+        };
+
+        let headers = self.music_headers();
+        let client = self.host.client().await?;
+        let page = ytm::next_radio(
+            &client,
+            &chip.playlist_id,
+            None,
+            Some(&chip.params),
+            None,
+            headers,
+        )
+        .await?;
+        if page.tracks.is_empty() {
+            return Err("Тюнер не вернул треки".into());
+        }
+
+        let active_chip = chip.label.clone();
+        if switch_now {
+            let source_label = {
+                let st = self.state.lock().unwrap();
+                st.radio_session
+                    .as_ref()
+                    .map(|rs| rs.source_label.clone())
+                    .unwrap_or_else(|| "Микс".into())
+            };
+            let track = self
+                .start_radio_tracks(
+                    page.tracks,
+                    source_label,
+                    page.playlist_id,
+                    chip.params,
+                    page.continuation,
+                    if page.chips.is_empty() {
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .radio_session
+                            .as_ref()
+                            .map(|rs| rs.chips.clone())
+                            .unwrap_or_default()
+                    } else {
+                        page.chips
+                    },
+                    false,
+                    false,
+                    false,
+                    "now",
+                )
+                .await?;
+            if let Some(rs) = self.state.lock().unwrap().radio_session.as_mut() {
+                rs.active_chip = active_chip.clone();
+            }
+            Ok(json!({
+                "ok": true,
+                "reply": format!("Переключил микс на «{active_chip}»: {} — {}", track.author, track.title),
+                "active_chip": active_chip,
+                "close_dialog": close_dialog
+            }))
+        } else {
+            let mut st = self.state.lock().unwrap();
+            let mut exclude = HashSet::new();
+            if !st.track.id.is_empty() {
+                exclude.insert(st.track.id.clone());
+            }
+            let fresh = if let Some(rs) = st.radio_session.as_mut() {
+                rs.active_chip = active_chip.clone();
+                rs.playlist_id = page.playlist_id;
+                rs.params = chip.params;
+                rs.continuation = page.continuation;
+                if !page.chips.is_empty() {
+                    rs.chips = page.chips;
+                }
+                rs.filter_new(page.tracks, &exclude)
+            } else {
+                page.tracks
+            };
+            st.related = fresh.into();
+            st.preloaded = None;
+            self.wake.notify_one();
+            Ok(json!({
+                "ok": true,
+                "reply": format!("Обновил очередь под «{active_chip}»"),
+                "active_chip": active_chip,
+                "close_dialog": close_dialog
+            }))
+        }
+    }
+
+    async fn dj_info(self: &Arc<Self>, body: &Value) -> Value {
+        let scope = body["scope"].as_str().unwrap_or("all");
+        let need_catalog = matches!(scope, "mixes" | "playlists" | "all");
+        let catalog = if need_catalog {
+            self.ensure_ytm_catalog(false).await
+        } else {
+            self.ytm_catalog
+                .lock()
+                .await
+                .clone()
+                .unwrap_or_default()
+        };
+        let has_cookies = !self.music_headers().is_empty();
+        let cookies_active = has_cookies && !catalog.cookies_expired;
+        let cookies_expired = catalog.cookies_expired;
+
+        let (now_val, tuner_val, now_line, tuner_line) = {
+            let st = self.state.lock().unwrap();
+            let active = st.phase != Phase::Idle && !st.track.id.is_empty();
+            let source_label = st
+                .radio_session
+                .as_ref()
+                .map(|rs| rs.source_label.clone())
+                .unwrap_or_default();
+            let now_v = if active {
+                json!({
+                    "playing": st.playing(),
+                    "track": st.track,
+                    "source_label": source_label,
+                    "queue_len": st.queue.len() + st.related.len()
+                })
+            } else {
+                json!({"playing": false})
+            };
+            let now_s = if active {
+                let state_word = if st.playing() { "Играет" } else { "На паузе" };
+                if source_label.is_empty() {
+                    format!("{state_word}: {} — {}", st.track.author, st.track.title)
+                } else {
+                    format!("{state_word} ({source_label}): {} — {}", st.track.author, st.track.title)
+                }
+            } else {
+                "Сейчас ничего не играет".into()
+            };
+            let (tuner_v, tuner_s) = if let Some(rs) = st.radio_session.as_ref() {
+                let labels: Vec<String> = rs.chips.iter().map(|c| c.label.clone()).collect();
+                let tv = json!({
+                    "active_chip": rs.active_chip,
+                    "chips": rs.chips
+                });
+                let ts = if labels.is_empty() {
+                    String::new()
+                } else {
+                    format!("Тюнер: {}", labels.join(", "))
+                };
+                (tv, ts)
+            } else {
+                (json!({"active_chip": "", "chips": []}), String::new())
+            };
+            (now_v, tuner_v, now_s, tuner_s)
+        };
+
+        let mut summary_parts = Vec::new();
+        if matches!(scope, "now" | "all") {
+            summary_parts.push(now_line);
+        }
+        if matches!(scope, "mixes" | "all") && !catalog.mixes.is_empty() {
+            let mix_names: Vec<String> = catalog
+                .mixes
+                .iter()
+                .map(|m| {
+                    if m.subtitle.is_empty() {
+                        m.title.clone()
+                    } else {
+                        format!("{} ({})", m.title, m.subtitle)
+                    }
+                })
+                .collect();
+            summary_parts.push(format!("Миксы: {}", mix_names.join("; ")));
+        }
+        if matches!(scope, "playlists" | "all") && !catalog.playlists.is_empty() {
+            let pl_names: Vec<String> = catalog
+                .playlists
+                .iter()
+                .take(15)
+                .map(|p| p.title.clone())
+                .collect();
+            summary_parts.push(format!("Плейлисты: {}", pl_names.join(", ")));
+        }
+        if matches!(scope, "tuner" | "all") && !tuner_line.is_empty() {
+            summary_parts.push(tuner_line);
+        }
+        if cookies_expired {
+            summary_parts.push("Внимание: cookies YouTube Music истекли, работает запасной режим".into());
+        }
+
+        json!({
+            "ok": true,
+            "summary": summary_parts.join("\n"),
+            "cookies_active": cookies_active,
+            "cookies_expired": cookies_expired,
+            "now": now_val,
+            "mixes": catalog.mixes,
+            "playlists": catalog.playlists,
+            "tuner": tuner_val,
+            "close_dialog": false
+        })
     }
 }
 
@@ -3804,6 +5139,8 @@ mod tests {
                 bitrate: 160_000,
                 loudness_db: None,
                 available_summary: String::new(),
+                playback_url: None,
+                watchtime_url: None,
             });
             st.related.push_back(Track {
                 id: "jNQXAC9IVRw".into(),
@@ -3844,6 +5181,7 @@ mod tests {
             url: "http://127.0.0.1:9".parse().unwrap(),
             agent: "", client: "", length: 0, duration: 164.0, ready: Instant::now(),
             itag: 0, bitrate: 0, loudness_db: None, available_summary: String::new(),
+            playback_url: None, watchtime_url: None,
         };
 
         for (original, replacement, paused) in [
@@ -4236,6 +5574,97 @@ mod tests {
             .collect();
         yt.append_to_followed_queue(Some(7), &batch);
         assert_eq!(yt.state.lock().unwrap().queue.len(), 100);
+    }
+
+    #[test]
+    fn radio_session_dedup_6h_and_tuner_chip_lookup() {
+        let chips = vec![
+            ytm::TunerChip {
+                preset: "discover".into(),
+                label: "Открытия".into(),
+                playlist_id: "RDTMAK5uy_disc".into(),
+                params: "p1".into(),
+                selected: false,
+            },
+            ytm::TunerChip {
+                preset: "genre".into(),
+                label: "Электроника".into(),
+                playlist_id: "RDTMAK5uy_elec".into(),
+                params: "p2".into(),
+                selected: true,
+            },
+        ];
+        let mut session = RadioSession::new(
+            "Мой супермикс".into(),
+            "RDTMAK5uy_super".into(),
+            String::new(),
+            "CONT_1".into(),
+            chips,
+            false,
+        );
+        assert_eq!(session.active_chip, "Электроника");
+        session.mark_played("trk00000001");
+        assert!(session.is_recently_played("trk00000001"));
+        assert!(!session.is_recently_played("trk00000002"));
+
+        let exclude = HashSet::from(["trk00000003".to_string()]);
+        let filtered = session.filter_new(
+            vec![
+                Track::from_id("trk00000001".into()),
+                Track::from_id("trk00000002".into()),
+                Track::from_id("trk00000002".into()),
+                Track::from_id("trk00000003".into()),
+            ],
+            &exclude,
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "trk00000002");
+
+        assert_eq!(
+            session.find_chip("discover", None).unwrap().playlist_id,
+            "RDTMAK5uy_disc"
+        );
+        assert_eq!(
+            session.find_chip("genre", Some("электр")).unwrap().playlist_id,
+            "RDTMAK5uy_elec"
+        );
+        assert!(session.find_chip("workout", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn enqueue_position_next_pushes_front_and_context_returns_summary() {
+        let dir = std::env::temp_dir().join(format!(
+            "yt-dj-next-test-{}",
+            hex::encode(random::<4>().unwrap())
+        ));
+        let yt = Arc::new(Youtube::new(Host::new(
+            Arc::new(|_, _| Box::pin(async { Ok(json!({})) })),
+            dir,
+        )));
+        yt.state
+            .lock()
+            .unwrap()
+            .queue
+            .push_back(Track::from_id("dQw4w9WgXcQ".into()));
+
+        yt.command(
+            "enqueue",
+            &json!({
+                "id": "jNQXAC9IVRw",
+                "title": "Next Track",
+                "author": "Artist",
+                "position": "next"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(yt.state.lock().unwrap().queue[0].id, "jNQXAC9IVRw");
+        assert_eq!(yt.state.lock().unwrap().queue[1].id, "dQw4w9WgXcQ");
+
+        let ctx = yt.dj_info(&json!({"scope": "now"})).await;
+        assert_eq!(ctx["ok"], true);
+        assert_eq!(ctx["close_dialog"], false);
+        assert!(ctx["summary"].as_str().unwrap().contains("ничего не играет"));
     }
 }
 

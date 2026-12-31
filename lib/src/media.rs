@@ -894,6 +894,8 @@ mod tests {
             bitrate: 160_000,
             loudness_db: None,
             available_summary: String::new(),
+            playback_url: None,
+            watchtime_url: None,
         };
         let client = Client::builder().no_proxy().build().unwrap();
         let mut input = Input::new(client.clone(), stream.clone(), 0);
@@ -960,6 +962,8 @@ mod tests {
             bitrate: 160_000,
             loudness_db: None,
             available_summary: String::new(),
+            playback_url: None,
+            watchtime_url: None,
         };
         let client = Client::builder()
             .no_proxy()

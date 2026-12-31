@@ -30,6 +30,39 @@
       "default": false
     },
     {
+      "key": "default_music_mode",
+      "label": "Режим музыки по умолчанию",
+      "type": "select",
+      "section": "Персональный DJ (YouTube Music)",
+      "hint": "Что включать по команде «включи музыку» без уточнения.",
+      "options": ["Супермикс", "Супермикс: больше нового", "Рекомендации для вас"],
+      "default": "Супермикс"
+    },
+    {
+      "key": "dj_token",
+      "label": "Токен локального DJ-API",
+      "type": "password",
+      "section": "Персональный DJ (YouTube Music)",
+      "hint": "Если задан, плагин поднимает локальный HTTP API (127.0.0.1) для навыка DJ.",
+      "default": ""
+    },
+    {
+      "key": "dj_port",
+      "label": "Порт локального DJ-API",
+      "type": "number",
+      "section": "Персональный DJ (YouTube Music)",
+      "hint": "Локальный порт (только 127.0.0.1), по умолчанию 18471.",
+      "default": 18471
+    },
+    {
+      "key": "ytm_brand_page_id",
+      "label": "ID бренд-аккаунта YouTube Music",
+      "type": "text",
+      "section": "Персональный DJ (YouTube Music)",
+      "hint": "Необязательный заголовок X-Goog-PageId, если музыка привязана к бренд-каналу.",
+      "default": ""
+    },
+    {
       "key": "sb_enabled",
       "label": "Включить SponsorBlock",
       "type": "bool",

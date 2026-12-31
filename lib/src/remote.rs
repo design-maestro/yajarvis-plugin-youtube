@@ -15,7 +15,7 @@ pub const WEB_VERSION: &str = "2.20261112.01.00";
 pub const TV_AGENT: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
 const TV_VERSION: &str = "4.20240101";
 const TV_BROWSE_VERSION: &str = "7.20260114.12.00";
-const WEB_REMIX_VERSION: &str = "1.20260114.01.00";
+pub(crate) const WEB_REMIX_VERSION: &str = "1.20260114.01.00";
 const VR_VERSION: &str = "1.65.10";
 const VR_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
@@ -297,6 +297,8 @@ pub struct Stream {
     pub bitrate: u64,
     pub loudness_db: Option<f32>,
     pub available_summary: String,
+    pub playback_url: Option<String>,
+    pub watchtime_url: Option<String>,
 }
 
 fn is_studio_audio_candidate(query_lower: &str, track: &Track) -> bool {
@@ -428,15 +430,25 @@ impl Remote {
         Ok(vec![])
     }
 
-    /// Общий поиск YouTube Music: треки и клипы без обзоров и геймплея.
+    /// Общий поиск YouTube Music: сначала фильтр Songs, затем общий и Videos fallback.
     pub async fn search_music(&self, query: &str) -> Result<Vec<Track>, String> {
         let client = self.host.client().await?;
-        for params in [None, Some("EgWKAQIQAWoKEAkQChAFEAMQBA==")] {
+        for params in [
+            Some(crate::ytm::PARAMS_SONGS),
+            None,
+            Some("EgWKAQIQAWoKEAkQChAFEAMQBA=="),
+        ] {
             let mut ytm_body = json!({"context":{"client":web_remix()},"query":query});
             if let Some(p) = params {
                 ytm_body["params"] = p.into();
             }
             if let Ok(data) = post_music(&client, "search", &ytm_body, HeaderMap::new()).await {
+                if params == Some(crate::ytm::PARAMS_SONGS) {
+                    let songs = crate::ytm::parse_search_songs(&data);
+                    if !songs.is_empty() {
+                        return Ok(songs);
+                    }
+                }
                 let mut result = vec![];
                 organic(&data["contents"], &mut result, &mut HashSet::new(), 0);
                 if !result.is_empty() {
@@ -1097,6 +1109,28 @@ impl Remote {
         Ok(parse_mix(&data, id))
     }
     pub async fn related(&self, id: &str, mut headers: HeaderMap) -> Result<Vec<Track>, String> {
+        if let Ok(client) = self.host.client().await {
+            let rdamvm = format!("RDAMVM{id}");
+            if let Ok(page) = crate::ytm::next_radio(
+                &client,
+                &rdamvm,
+                Some(id),
+                None,
+                None,
+                HeaderMap::new(),
+            )
+            .await
+            {
+                let ytm_tracks: Vec<Track> = page
+                    .tracks
+                    .into_iter()
+                    .filter(|t| t.id != id)
+                    .collect();
+                if !ytm_tracks.is_empty() {
+                    return Ok(ytm_tracks);
+                }
+            }
+        }
         let tracks = self.mix(id, headers.clone()).await?;
         if !tracks.is_empty() {
             return Ok(tracks);
@@ -1265,7 +1299,7 @@ async fn vr(client: &Client, id: &str, visitor: &str) -> Result<(Track, Stream),
 fn web() -> Value {
     json!({"clientName":"WEB","clientVersion":WEB_VERSION,"hl":"ru","gl":"RU"})
 }
-fn web_remix() -> Value {
+pub(crate) fn web_remix() -> Value {
     json!({"clientName":"WEB_REMIX","clientVersion":WEB_REMIX_VERSION,"hl":"ru","gl":"RU"})
 }
 fn has_bearer(headers: &HeaderMap) -> bool {
@@ -1307,27 +1341,39 @@ async fn post(
         .map_err(|_| "Нет соединения с YouTube")?;
     response_json(response).await
 }
-async fn post_music(
+pub(crate) async fn post_music(
     client: &Client,
     path: &str,
     body: &Value,
     mut headers: HeaderMap,
 ) -> Result<Value, String> {
     strip_bearer(&mut headers);
-    headers.remove(reqwest::header::ORIGIN);
-    headers.remove("X-Origin");
-    headers.remove("X-YouTube-Client-Name");
-    headers.remove("X-YouTube-Client-Version");
-    if headers.get(reqwest::header::AUTHORIZATION).is_some_and(|v| v.as_bytes().starts_with(b"SAPISIDHASH")) {
-        headers.remove(reqwest::header::AUTHORIZATION);
-        headers.remove(reqwest::header::COOKIE);
+    let is_music_origin = headers
+        .get(reqwest::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "https://music.youtube.com");
+    if !is_music_origin {
+        headers.remove(reqwest::header::ORIGIN);
+        headers.remove("X-Origin");
+        headers.remove("X-YouTube-Client-Name");
+        headers.remove("X-YouTube-Client-Version");
+        if headers
+            .get(reqwest::header::AUTHORIZATION)
+            .is_some_and(|v| v.as_bytes().starts_with(b"SAPISIDHASH"))
+        {
+            headers.remove(reqwest::header::AUTHORIZATION);
+            headers.remove(reqwest::header::COOKIE);
+        }
     }
-    let response = client
+    let mut req = client
         .post(format!(
             "https://music.youtube.com/youtubei/v1/{path}?prettyPrint=false"
         ))
-        .header("User-Agent", WEB_AGENT)
-        .header("Origin", "https://music.youtube.com")
+        .header("User-Agent", WEB_AGENT);
+    if !is_music_origin {
+        req = req.header("Origin", "https://music.youtube.com");
+    }
+    let response = req
         .headers(headers)
         .json(body)
         .send()
@@ -3170,6 +3216,14 @@ async fn formats(
     let loudness_db = data["playerConfig"]["audioConfig"]["loudnessDb"]
         .as_f64()
         .map(|v| v as f32);
+    let playback_url = data["playbackTracking"]["videostatsPlaybackUrl"]["baseUrl"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let watchtime_url = data["playbackTracking"]["videostatsWatchtimeUrl"]["baseUrl"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let mut candidates: Vec<_> = data["streamingData"]["adaptiveFormats"]
         .as_array()
@@ -3227,6 +3281,8 @@ async fn formats(
                 bitrate,
                 loudness_db: fmt_loudness,
                 available_summary,
+                playback_url,
+                watchtime_url,
             },
         ));
     }
