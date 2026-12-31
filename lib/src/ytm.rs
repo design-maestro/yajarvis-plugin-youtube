@@ -114,6 +114,14 @@ impl CatalogCache {
         let now_sec = (now() / 1000).max(0) as u64;
         self.fetched_at_unix > 0 && now_sec.saturating_sub(self.fetched_at_unix) < YTM_CATALOG_TTL_SECS
     }
+
+    pub fn has_content(&self) -> bool {
+        !self.mixes.is_empty()
+            || !self.moods.is_empty()
+            || !self.seasonal.is_empty()
+            || !self.playlists.is_empty()
+            || self.cookies_expired
+    }
 }
 
 pub fn load_catalog_cache(path: &Path) -> Option<CatalogCache> {
@@ -122,10 +130,13 @@ pub fn load_catalog_cache(path: &Path) -> Option<CatalogCache> {
     let mut json_bytes = Vec::new();
     dec.read_to_end(&mut json_bytes).ok()?;
     let cache: CatalogCache = serde_json::from_slice(&json_bytes).ok()?;
-    cache.is_fresh().then_some(cache)
+    (cache.is_fresh() && cache.has_content()).then_some(cache)
 }
 
 pub fn save_catalog_cache(path: &Path, cache: &CatalogCache) {
+    if !cache.has_content() {
+        return;
+    }
     let Ok(json_bytes) = serde_json::to_vec(cache) else {
         return;
     };
@@ -2252,5 +2263,32 @@ mod tests {
         assert_eq!(ranked.len(), 3);
         assert_eq!(ranked[0].playlist_id, "PL_clean_ru");
         assert_eq!(ranked.last().unwrap().playlist_id, "PL_spam");
+    }
+
+    #[test]
+    fn empty_catalog_cache_is_not_saved_or_loaded() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-empty-cache-test-{}",
+            hex::encode(random::<4>().unwrap_or([1, 2, 3, 4]))
+        ));
+        let path = dir.join("ytm-catalog-cache.json.gz");
+        let empty = CatalogCache {
+            fetched_at_unix: (now() / 1000).max(0) as u64,
+            authed: true,
+            cookies_expired: false,
+            ..Default::default()
+        };
+        assert!(!empty.has_content());
+        save_catalog_cache(&path, &empty);
+        assert!(!path.exists(), "empty catalog should not be written to disk");
+
+        // Even if an empty gzipped catalog already existed on disk, load_catalog_cache rejects it.
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = serde_json::to_vec(&empty).unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&bytes).unwrap();
+        std::fs::write(&path, enc.finish().unwrap()).unwrap();
+        assert!(load_catalog_cache(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

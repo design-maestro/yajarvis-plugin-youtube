@@ -964,7 +964,16 @@ impl Youtube {
                     log::warn!("YouTube: авторизованный TVHTML5 не сработал ({error}), пробую резервный путь");
                     match self.remote.resolve(&track.id, HeaderMap::new(), prefer_tv).await {
                         Ok(value) => value,
-                        Err(_) => return Err(error),
+                        Err(fallback_err) => {
+                            log::warn!("YouTube: резервный путь тоже не сработал ({fallback_err})");
+                            return Err(if error == "Нет соединения с YouTube"
+                                && fallback_err != "Нет соединения с YouTube"
+                            {
+                                fallback_err
+                            } else {
+                                error
+                            });
+                        }
                     }
                 }
             }
@@ -3763,13 +3772,37 @@ impl Youtube {
 
         let headers = self.music_headers();
         let has_music_cookies = !headers.is_empty();
-        let Ok(client) = self.host.client().await else {
+        let Ok(mut client) = self.host.client().await else {
             return ytm::CatalogCache::default();
         };
 
-        let home = ytm::fetch_home(&client, headers.clone(), None)
-            .await
-            .unwrap_or_default();
+        let home_res = match ytm::fetch_home(&client, headers.clone(), None).await {
+            Ok(h) => Ok(h),
+            Err(err) => {
+                log::warn!("YouTube Music: сбой загрузки каталога ({err}), повторяю с новым соединением");
+                self.host.close();
+                if let Ok(fresh) = self.host.client().await {
+                    client = fresh;
+                    ytm::fetch_home(&client, headers.clone(), None).await
+                } else {
+                    Err(err)
+                }
+            }
+        };
+        let home = match home_res {
+            Ok(h) => h,
+            Err(err) => {
+                log::warn!("YouTube Music: не удалось обновить каталог ({err}), не кэширую пустой результат");
+                if let Some(prev) = self.ytm_catalog.lock().await.clone() {
+                    return prev;
+                }
+                return ytm::CatalogCache {
+                    fetched_at_unix: 0,
+                    authed: has_music_cookies,
+                    ..Default::default()
+                };
+            }
+        };
         let cookies_expired = has_music_cookies && home.logged_out;
         let authed = has_music_cookies && !cookies_expired;
 
@@ -3802,8 +3835,10 @@ impl Youtube {
             playlists,
             editorial: home.editorial,
         };
-        ytm::save_catalog_cache(&self.ytm_catalog_cache_path(), &cache);
-        *self.ytm_catalog.lock().await = Some(cache.clone());
+        if cache.has_content() {
+            ytm::save_catalog_cache(&self.ytm_catalog_cache_path(), &cache);
+            *self.ytm_catalog.lock().await = Some(cache.clone());
+        }
         cache
     }
 
@@ -3814,10 +3849,26 @@ impl Youtube {
         match path {
             "/dj/play" => match self.dj_play(body).await {
                 Ok(v) => (200, v),
+                Err(ref e) if e == "Нет соединения с YouTube" => {
+                    log::warn!("YouTube DJ /dj/play: сбой сети, сбрасываю пул соединений и повторяю");
+                    self.host.close();
+                    match self.dj_play(body).await {
+                        Ok(v) => (200, v),
+                        Err(e) => (400, json!({"ok": false, "error": e})),
+                    }
+                }
                 Err(e) => (400, json!({"ok": false, "error": e})),
             },
             "/dj/tune" => match self.dj_tune(body).await {
                 Ok(v) => (200, v),
+                Err(ref e) if e == "Нет соединения с YouTube" => {
+                    log::warn!("YouTube DJ /dj/tune: сбой сети, сбрасываю пул соединений и повторяю");
+                    self.host.close();
+                    match self.dj_tune(body).await {
+                        Ok(v) => (200, v),
+                        Err(e) => (400, json!({"ok": false, "error": e})),
+                    }
+                }
                 Err(e) => (400, json!({"ok": false, "error": e})),
             },
             "/dj/info" => (200, self.dj_info(body).await),

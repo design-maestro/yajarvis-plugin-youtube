@@ -269,16 +269,35 @@ impl Account {
     async fn form(&self, path: &str, values: &[(&str, &str)]) -> Result<Value, String> {
         let mut fields = values.to_vec();
         fields.push(("client_id", CLIENT));
-        let response = self
-            .host
-            .client()
-            .await?
-            .post(format!("https://www.youtube.com/o/oauth2/{path}"))
-            .header("User-Agent", TV_AGENT)
-            .form(&fields)
-            .send()
-            .await
-            .map_err(|_| "Нет соединения с Google")?;
+        let url = format!("https://www.youtube.com/o/oauth2/{path}");
+        let response = {
+            let mut last = None;
+            for attempt in 1..=2 {
+                let sent = self
+                    .host
+                    .client()
+                    .await?
+                    .post(&url)
+                    .header("User-Agent", TV_AGENT)
+                    .timeout(Duration::from_secs(8))
+                    .form(&fields)
+                    .send()
+                    .await;
+                match sent {
+                    Ok(resp) => {
+                        last = Some(resp);
+                        break;
+                    }
+                    Err(_) if attempt == 1 => {
+                        log::warn!("YouTube OAuth {path}: сбой сети, повторяю с новым соединением");
+                        self.host.close();
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    Err(_) => return Err("Нет соединения с Google".into()),
+                }
+            }
+            last.ok_or("Нет соединения с Google")?
+        };
         let status = response.status();
         // OAuth errors return HTTP 400 with a machine-readable reason.
         let mut data = Vec::new();

@@ -1203,7 +1203,15 @@ impl Remote {
             headers.insert("Origin",reqwest::header::HeaderValue::from_static("https://www.youtube.com"));
             let body = tv_player_body(id, &visitor, prepared.timestamp);
             let start=Instant::now();
-            let data=post(&client,"player",TV_AGENT,&body,headers).await?;
+            let data = match post(&client, "player", TV_AGENT, &body, headers.clone()).await {
+                Ok(v) => v,
+                Err(ref e) if e == "Нет соединения с YouTube" => {
+                    self.host.close();
+                    let fresh = self.host.client().await?;
+                    post(&fresh, "player", TV_AGENT, &body, headers).await?
+                }
+                Err(e) => return Err(e),
+            };
             formats(&data,id,"TVHTML5",TV_AGENT,Some(&prepared),start+ad_wait(&data)).await
         }.await;
         match tv {
@@ -1322,6 +1330,96 @@ fn strip_bearer(headers: &mut HeaderMap) {
         headers.remove(reqwest::header::AUTHORIZATION);
     }
 }
+fn short_reqwest_error(err: &reqwest::Error) -> String {
+    let mut parts = Vec::new();
+    if err.is_timeout() {
+        parts.push("timeout".to_string());
+    }
+    if err.is_connect() {
+        parts.push("connect".to_string());
+    }
+    if err.is_request() {
+        parts.push("request".to_string());
+    }
+    if err.is_body() {
+        parts.push("body".to_string());
+    }
+    if err.is_decode() {
+        parts.push("decode".to_string());
+    }
+    let mut cur = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && !parts.iter().any(|p| p == &msg) {
+            parts.push(msg);
+        }
+        cur = src.source();
+    }
+    if parts.is_empty() {
+        parts.push("network error".to_string());
+    }
+    parts.join(": ").chars().take(160).collect()
+}
+
+fn is_transient_response_error(err: &str) -> bool {
+    err == "Обрыв ответа сервиса"
+        || matches!(
+            err,
+            "Сервис ответил 500"
+                | "Сервис ответил 502"
+                | "Сервис ответил 503"
+                | "Сервис ответил 504"
+                | "Сервис ответил 520"
+                | "Сервис ответил 522"
+                | "Сервис ответил 524"
+        )
+}
+
+async fn post_json_with_retry(
+    client: &Client,
+    url: &str,
+    agent: &str,
+    body: &Value,
+    headers: HeaderMap,
+    label: &str,
+) -> Result<Value, String> {
+    const MAX_ATTEMPTS: usize = 3;
+    let backoffs = [Duration::from_millis(150), Duration::from_millis(350)];
+    for attempt in 1..=MAX_ATTEMPTS {
+        let sent = client
+            .post(url)
+            .header("User-Agent", agent)
+            .headers(headers.clone())
+            .timeout(Duration::from_secs(6))
+            .json(body)
+            .send()
+            .await;
+        match sent {
+            Ok(response) => match response_json(response).await {
+                Ok(v) => return Ok(v),
+                Err(err) if is_transient_response_error(&err) && attempt < MAX_ATTEMPTS => {
+                    log::warn!(
+                        "YouTube API {label}: временный сбой ответа (попытка {attempt}/{MAX_ATTEMPTS}): {err}"
+                    );
+                    tokio::time::sleep(backoffs[attempt - 1]).await;
+                }
+                Err(err) => return Err(err),
+            },
+            Err(err) => {
+                log::warn!(
+                    "YouTube API {label}: сбой сети (попытка {attempt}/{MAX_ATTEMPTS}): {}",
+                    short_reqwest_error(&err)
+                );
+                if err.is_timeout() || attempt == MAX_ATTEMPTS {
+                    return Err("Нет соединения с YouTube".into());
+                }
+                tokio::time::sleep(backoffs[attempt - 1]).await;
+            }
+        }
+    }
+    Err("Нет соединения с YouTube".into())
+}
+
 async fn post(
     client: &Client,
     path: &str,
@@ -1329,18 +1427,11 @@ async fn post(
     body: &Value,
     headers: HeaderMap,
 ) -> Result<Value, String> {
-    let response = client
-        .post(format!(
-            "https://www.youtube.com/youtubei/v1/{path}?prettyPrint=false"
-        ))
-        .header("User-Agent", agent)
-        .headers(headers)
-        .json(body)
-        .send()
-        .await
-        .map_err(|_| "Нет соединения с YouTube")?;
-    response_json(response).await
+    let url = format!("https://www.youtube.com/youtubei/v1/{path}?prettyPrint=false");
+    let label = format!("www/{path}");
+    post_json_with_retry(client, &url, agent, body, headers, &label).await
 }
+
 pub(crate) async fn post_music(
     client: &Client,
     path: &str,
@@ -1364,22 +1455,14 @@ pub(crate) async fn post_music(
             headers.remove(reqwest::header::AUTHORIZATION);
             headers.remove(reqwest::header::COOKIE);
         }
+        headers.insert(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_static("https://music.youtube.com"),
+        );
     }
-    let mut req = client
-        .post(format!(
-            "https://music.youtube.com/youtubei/v1/{path}?prettyPrint=false"
-        ))
-        .header("User-Agent", WEB_AGENT);
-    if !is_music_origin {
-        req = req.header("Origin", "https://music.youtube.com");
-    }
-    let response = req
-        .headers(headers)
-        .json(body)
-        .send()
-        .await
-        .map_err(|_| "Нет соединения с YouTube")?;
-    response_json(response).await
+    let url = format!("https://music.youtube.com/youtubei/v1/{path}?prettyPrint=false");
+    let label = format!("music/{path}");
+    post_json_with_retry(client, &url, WEB_AGENT, body, headers, &label).await
 }
 fn label(v: &Value) -> String {
     if let Some(s) = v.as_str().or_else(|| v["simpleText"].as_str()) {
@@ -4551,5 +4634,58 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].id, "dQw4w9WgXcQ");
+    }
+
+    #[test]
+    fn is_transient_response_error_matches_only_retryable_errors() {
+        assert!(is_transient_response_error("Обрыв ответа сервиса"));
+        assert!(is_transient_response_error("Сервис ответил 502"));
+        assert!(is_transient_response_error("Сервис ответил 503"));
+        assert!(is_transient_response_error("Сервис ответил 504"));
+        assert!(!is_transient_response_error("Сервис ответил 400"));
+        assert!(!is_transient_response_error("Сервис ответил 403"));
+        assert!(!is_transient_response_error("Неверный JSON сервиса"));
+    }
+
+    #[tokio::test]
+    async fn post_json_with_retry_recovers_from_dropped_connection_and_503() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Attempt 1: drop immediately (EOF / reset)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s1.read(&mut buf).await;
+            drop(s1);
+
+            // Attempt 2: HTTP 503
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            let _ = s2
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            drop(s2);
+
+            // Attempt 3: HTTP 200 JSON
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = s3.read(&mut buf).await;
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s3.write_all(resp.as_bytes()).await;
+            drop(s3);
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/youtubei/v1/search?prettyPrint=false");
+        let res = post_json_with_retry(&client, &url, WEB_AGENT, &json!({}), HeaderMap::new(), "test")
+            .await
+            .expect("should succeed on 3rd attempt");
+        assert_eq!(res, json!({"ok": true}));
+        server.await.unwrap();
     }
 }
