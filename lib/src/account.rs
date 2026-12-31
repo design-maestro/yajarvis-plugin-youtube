@@ -380,8 +380,35 @@ impl Account {
         if data.len() > 200 << 10 {
             return Err("Файл cookies.txt слишком большой".into());
         }
-        remote.check_cookies(parse_cookies(data)?).await?;
-        save(&self.host.data.join(COOKIES), data.as_bytes())
+        let normalized = normalize_cookies_input(data);
+        let payload = if normalized.is_empty() {
+            data
+        } else {
+            &normalized
+        };
+        remote.check_cookies(parse_cookies(payload)?).await?;
+        save(&self.host.data.join(COOKIES), payload.as_bytes())
+    }
+
+    pub fn save_cookies_from_setting(&self, raw: &str) -> Result<bool, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if trimmed.len() > 200 << 10 {
+            return Err("Слишком длинные cookies".into());
+        }
+        let normalized = normalize_cookies_input(trimmed);
+        if normalized.is_empty() {
+            return Err("Не удалось распознать формат cookies".into());
+        }
+        parse_music_cookies(&normalized, None)?;
+        let path = self.host.data.join(COOKIES);
+        if fs::read_to_string(&path).ok().as_deref() == Some(normalized.as_str()) {
+            return Ok(false);
+        }
+        save(&path, normalized.as_bytes())?;
+        Ok(true)
     }
 
     pub fn clear_cookies(&self) -> Result<(), String> {
@@ -404,10 +431,54 @@ fn expiry(reply: &Value) -> Instant {
         )
 }
 
+pub(crate) fn normalize_cookies_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_netscape = trimmed.lines().any(|line| {
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line).trim();
+        !line.is_empty() && !line.starts_with('#') && line.split('\t').count() >= 7
+    });
+    if is_netscape {
+        return trimmed.to_string();
+    }
+
+    let flat = trimmed.replace(['\r', '\n'], " ");
+    let mut header = flat.trim();
+    if header.len() >= 7 && header[..7].eq_ignore_ascii_case("cookie:") {
+        header = header[7..].trim();
+    }
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut count = 0usize;
+    for part in header.split(';') {
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            || value.is_empty()
+            || !value
+                .bytes()
+                .all(|b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+        {
+            continue;
+        }
+        out.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}\n"));
+        count += 1;
+    }
+    if count == 0 { String::new() } else { out }
+}
+
 fn parse_cookies(data: &str) -> Result<HeaderMap, String> {
+    let normalized = normalize_cookies_input(data);
     let mut cookies = std::collections::BTreeMap::new();
     let timestamp = now() / 1000;
-    for line in data.lines() {
+    for line in normalized.lines() {
         let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
         if line.starts_with('#') {
             continue;
@@ -489,10 +560,11 @@ fn parse_cookies(data: &str) -> Result<HeaderMap, String> {
 }
 
 pub(crate) fn parse_music_cookies(data: &str, page_id: Option<&str>) -> Result<HeaderMap, String> {
+    let normalized = normalize_cookies_input(data);
     // (domain_specificity, value): music.youtube.com (2) overrides youtube.com (1).
     let mut cookies: std::collections::BTreeMap<&str, (u8, &str)> = std::collections::BTreeMap::new();
     let timestamp = now() / 1000;
-    for line in data.lines() {
+    for line in normalized.lines() {
         let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
         if line.starts_with('#') {
             continue;
@@ -639,5 +711,20 @@ mod tests {
         let web = parse_cookies(&data).unwrap();
         assert_eq!(web.get("Origin").unwrap(), "https://www.youtube.com");
         assert_eq!(web.get("X-YouTube-Client-Name").unwrap(), "1");
+    }
+
+    #[test]
+    fn normalize_cookies_input_converts_raw_header_and_preserves_netscape() {
+        let raw_header = "Cookie: SID=sid_val; SAPISID=sapi_val; __Secure-3PAPISID=p3_val; PREF=repeat=NONE";
+        let normalized = normalize_cookies_input(raw_header);
+        assert!(normalized.starts_with("# Netscape HTTP Cookie File\n"));
+        assert!(normalized.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsid_val\n"));
+        assert!(normalized.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsapi_val\n"));
+        let music = parse_music_cookies(raw_header, None).unwrap();
+        assert!(music.get(AUTHORIZATION).unwrap().to_str().unwrap().starts_with("SAPISIDHASH "));
+        assert!(music.get(COOKIE).unwrap().to_str().unwrap().contains("SAPISID=sapi_val"));
+
+        let netscape = ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\ts1\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsa1\n";
+        assert_eq!(normalize_cookies_input(netscape), netscape.trim());
     }
 }

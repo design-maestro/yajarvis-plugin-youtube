@@ -18,6 +18,7 @@ pub const PARAMS_SONGS: &str = "EgWKAQIIAWoKEAkQChAFEAMQBA==";
 pub const PARAMS_ARTISTS: &str = "EgWKAQIgAWoKEAkQChAFEAMQBA==";
 pub const PARAMS_ALBUMS: &str = "EgWKAQIYAWoKEAkQChAFEAMQBA==";
 pub const PARAMS_FEATURED_PLAYLISTS: &str = "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D";
+pub const PARAMS_COMMUNITY_PLAYLISTS: &str = "EgeKAQQoAEABagwQDhAKEAMQBRAJEAQ%3D";
 
 pub const SUPERMIX_PLAYLIST_ID: &str = "RDTMAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY";
 
@@ -1369,6 +1370,81 @@ pub async fn search_featured_playlists(
     Ok(parse_featured_playlists(&data))
 }
 
+pub async fn search_community_playlists(
+    client: &Client,
+    query: &str,
+    headers: HeaderMap,
+) -> Result<Vec<PersonalMix>, String> {
+    let body = json!({
+        "context": {"client": web_remix()},
+        "query": query,
+        "params": PARAMS_COMMUNITY_PLAYLISTS
+    });
+    let data = post_music(client, "search", &body, headers).await?;
+    Ok(parse_featured_playlists(&data))
+}
+
+pub fn rank_seasonal_playlists(playlists: Vec<PersonalMix>, query: &str) -> Vec<PersonalMix> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for pl in playlists {
+        if pl.playlist_id.is_empty() || !seen.insert(pl.playlist_id.clone()) {
+            continue;
+        }
+        unique.push(pl);
+    }
+    let words: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.chars().count() >= 3)
+        .collect();
+    let spam_terms = [
+        "2027",
+        "концерт",
+        "клипы",
+        "ремикс",
+        "хиты 2026",
+        "сборник 2026",
+        "слушать онлайн",
+        "без рекламы",
+    ];
+
+    let mut scored: Vec<(i32, usize, PersonalMix)> = unique
+        .into_iter()
+        .enumerate()
+        .map(|(idx, pl)| {
+            let title_low = pl.title.to_lowercase();
+            let sub_low = pl.subtitle.to_lowercase();
+            let mut score = 0i32;
+            for w in &words {
+                if title_low.contains(w.as_str()) {
+                    score += 30;
+                } else if sub_low.contains(w.as_str()) {
+                    score += 10;
+                }
+            }
+            let title_len = pl.title.chars().count();
+            if title_len <= 45 {
+                score += 15;
+            } else if title_len > 75 {
+                score -= 40;
+            }
+            for spam in spam_terms {
+                if title_low.contains(spam) {
+                    score -= 50;
+                }
+            }
+            if pl.playlist_id.starts_with("RDCLAK") {
+                score += 10;
+            }
+            (score, idx, pl)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, pl)| pl).collect()
+}
+
 pub async fn next_radio(
     client: &Client,
     playlist_id: &str,
@@ -2138,5 +2214,43 @@ mod tests {
         );
         assert_eq!(cat.seasonal.len(), 1);
         assert_eq!(cat.seasonal[0].title, "New Year's Eve celebrations");
+    }
+
+    #[test]
+    fn rank_seasonal_playlists_prefers_clean_russian_titles_over_seo_spam() {
+        let items = vec![
+            PersonalMix {
+                key: "featured".into(),
+                title: "НОВЫЙ ГОД 2027 ХИТЫ 2026 КОНЦЕРТ КЛИПЫ РЕМИКС СЛУШАТЬ ОНЛАЙН БЕЗ РЕКЛАМЫ СБОРНИК 2026".into(),
+                subtitle: "Spam Channel".into(),
+                playlist_id: "PL_spam".into(),
+                mix_index: None,
+            },
+            PersonalMix {
+                key: "featured".into(),
+                title: "Русские новогодние песни".into(),
+                subtitle: "Community".into(),
+                playlist_id: "PL_clean_ru".into(),
+                mix_index: None,
+            },
+            PersonalMix {
+                key: "featured".into(),
+                title: "Русские новогодние песни".into(),
+                subtitle: "Duplicate".into(),
+                playlist_id: "PL_clean_ru".into(),
+                mix_index: None,
+            },
+            PersonalMix {
+                key: "featured".into(),
+                title: "Christmas Hits".into(),
+                subtitle: "YouTube Music".into(),
+                playlist_id: "RDCLAK5uy_en".into(),
+                mix_index: None,
+            },
+        ];
+        let ranked = rank_seasonal_playlists(items, "русские новогодние песни");
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].playlist_id, "PL_clean_ru");
+        assert_eq!(ranked.last().unwrap().playlist_id, "PL_spam");
     }
 }

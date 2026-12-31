@@ -559,6 +559,20 @@ impl Youtube {
                 cfg.ytm_brand_page_id = pid.trim().to_string();
             }
         }
+        if let Some(raw_cookies) = settings.get("ytm_cookies").and_then(Value::as_str)
+            && !raw_cookies.trim().is_empty()
+        {
+            match self.account.save_cookies_from_setting(raw_cookies) {
+                Ok(true) => {
+                    let _ = std::fs::remove_file(self.host.data.join(ytm::YTM_CATALOG_CACHE_FILE));
+                    log::info!("YouTube Music: cookies обновлены из настроек");
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    log::warn!("YouTube Music: не удалось применить cookies из настроек: {e}");
+                }
+            }
+        }
         if let Some(arc) = self.self_weak.lock().unwrap().as_ref().and_then(Weak::upgrade) {
             arc.sync_dj_server();
         }
@@ -4116,38 +4130,123 @@ impl Youtube {
             "seasonal" => {
                 let catalog = self.ensure_ytm_catalog(false).await;
                 let needle = query.to_lowercase();
-                let mut target: Option<(String, String)> = None;
-                for shelf in &catalog.seasonal {
-                    if !needle.is_empty() && !shelf.title.to_lowercase().contains(&needle) {
-                        continue;
-                    }
-                    if let Some(pl) = shelf.playlists.first() {
-                        target = Some((pl.playlist_id.clone(), pl.title.clone()));
-                        break;
-                    }
-                    if !shelf.params.is_empty()
-                        && let Ok(list) =
-                            ytm::fetch_mood_category(&client, &shelf.params, headers.clone()).await
-                        && let Some(pl) = list.first()
+                let qualifiers = [
+                    "русск",
+                    "советск",
+                    "рок",
+                    "рэп",
+                    "джаз",
+                    "детск",
+                    "ретро",
+                    "лоу-фай",
+                    "lofi",
+                    "хип-хоп",
+                    "поп",
+                    "кино",
+                    "фильм",
+                ];
+                let has_qualifier = qualifiers.iter().any(|q| needle.contains(q));
+                let search_q = if query.is_empty() {
+                    "новогодняя музыка"
+                } else {
+                    query
+                };
+
+                let mut raw_candidates: Vec<ytm::PersonalMix> = Vec::new();
+                if has_qualifier {
+                    if let Ok(list) =
+                        ytm::search_community_playlists(&client, search_q, headers.clone()).await
                     {
-                        target = Some((pl.playlist_id.clone(), pl.title.clone()));
-                        break;
+                        raw_candidates.extend(list);
+                    }
+                    if let Ok(list) =
+                        ytm::search_featured_playlists(&client, search_q, headers.clone()).await
+                    {
+                        raw_candidates.extend(list);
+                    }
+                } else {
+                    for shelf in &catalog.seasonal {
+                        if !shelf.playlists.is_empty() {
+                            raw_candidates.extend(shelf.playlists.iter().cloned());
+                        } else if !shelf.params.is_empty()
+                            && let Ok(list) =
+                                ytm::fetch_mood_category(&client, &shelf.params, headers.clone())
+                                    .await
+                        {
+                            raw_candidates.extend(list);
+                        }
+                    }
+                    if let Ok(list) =
+                        ytm::search_featured_playlists(&client, search_q, headers.clone()).await
+                    {
+                        raw_candidates.extend(list);
+                    }
+                    if let Ok(list) = ytm::search_community_playlists(
+                        &client,
+                        "русские новогодние песни",
+                        headers.clone(),
+                    )
+                    .await
+                    {
+                        raw_candidates.extend(list);
                     }
                 }
-                if target.is_none() {
-                    let q = if query.is_empty() {
-                        "новогодняя музыка"
-                    } else {
-                        query
-                    };
-                    if let Ok(list) = ytm::search_featured_playlists(&client, q, headers.clone()).await
-                        && let Some(pl) = list.first()
+
+                let limit = if has_qualifier { 6 } else { 8 };
+                let mut candidates = ytm::rank_seasonal_playlists(raw_candidates, search_q);
+                candidates.truncate(limit);
+
+                let active_pid = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .radio_session
+                    .as_ref()
+                    .map(|s| s.playlist_id.clone())
+                    .unwrap_or_default();
+                let active_base = active_pid.strip_prefix("RDAMPL").unwrap_or(&active_pid);
+                if candidates.len() > 1 && !active_base.is_empty() {
+                    candidates.retain(|pl| {
+                        let base = pl
+                            .playlist_id
+                            .strip_prefix("RDAMPL")
+                            .unwrap_or(&pl.playlist_id);
+                        base != active_base
+                    });
+                }
+
+                if candidates.is_empty() {
+                    return Err("Не нашёл сезонную подборку".into());
+                }
+
+                let start_idx = {
+                    let rb = jarvis_home_common::random::<8>().unwrap_or([0; 8]);
+                    (u64::from_le_bytes(rb) as usize) % candidates.len()
+                };
+                let mut chosen: Option<(String, ytm::RadioPage)> = None;
+                for offset in 0..candidates.len() {
+                    let pl = &candidates[(start_idx + offset) % candidates.len()];
+                    if let Ok(page) =
+                        ytm::next_radio(&client, &pl.playlist_id, None, None, None, headers.clone())
+                            .await
+                        && !page.tracks.is_empty()
                     {
-                        target = Some((pl.playlist_id.clone(), pl.title.clone()));
+                        chosen = Some((pl.title.clone(), page));
+                        break;
+                    }
+                    if pl.playlist_id.starts_with("PL") {
+                        let rdampl = format!("RDAMPL{}", pl.playlist_id);
+                        if let Ok(page) =
+                            ytm::next_radio(&client, &rdampl, None, None, None, headers.clone())
+                                .await
+                            && !page.tracks.is_empty()
+                        {
+                            chosen = Some((pl.title.clone(), page));
+                            break;
+                        }
                     }
                 }
-                let (pid, title) = target.ok_or("Не нашёл сезонную подборку")?;
-                let page = ytm::next_radio(&client, &pid, None, None, None, headers).await?;
+                let (title, page) = chosen.ok_or("Не удалось загрузить сезонную подборку")?;
                 let track = self
                     .start_radio_tracks(
                         page.tracks,
@@ -4157,7 +4256,7 @@ impl Youtube {
                         page.continuation,
                         page.chips,
                         false,
-                        shuffle.unwrap_or(false),
+                        shuffle.unwrap_or(true),
                         false,
                         queue_position,
                     )
@@ -4171,15 +4270,27 @@ impl Youtube {
                 }))
             }
             "track_radio" => {
-                if query.is_empty() {
-                    return Err("Укажите трек для радио".into());
-                }
-                let songs = ytm::search_songs(&client, query, headers.clone()).await?;
-                let seed = songs.into_iter().next().ok_or("Трек не найден в YouTube Music")?;
+                let (seed, from_current) = if query.is_empty() {
+                    let current = self.state.lock().unwrap().track.clone();
+                    if current.id.is_empty() {
+                        return Err("Укажите трек для радио или сначала включите музыку".into());
+                    }
+                    (current, true)
+                } else {
+                    let songs = ytm::search_songs(&client, query, headers.clone()).await?;
+                    let found = songs
+                        .into_iter()
+                        .next()
+                        .ok_or("Трек не найден в YouTube Music")?;
+                    (found, false)
+                };
                 let rdamvm = format!("RDAMVM{}", seed.id);
                 let page = ytm::next_radio(&client, &rdamvm, Some(&seed.id), None, None, headers).await?;
                 let source_label = format!("Радио по треку {}", seed.title);
                 let mut tracks = page.tracks;
+                if from_current {
+                    tracks.retain(|t| t.id != seed.id);
+                }
                 if tracks.is_empty() {
                     tracks.push(seed.clone());
                 }
